@@ -10,6 +10,7 @@ const {
 } = require('./utils/studyEstimate');
 const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
+const { STUDY_MODES } = require('./utils/studyMode');
 const { SCALES, toPoints, fromPoints, average } = require('./utils/grades');
 const { refuseOverLimit } = require('./utils/limits');
 const {
@@ -825,12 +826,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
             FROM study_windows WHERE user_id = $1 ORDER BY weekday, start_time, id`,
             [userId]
         )).rows;
+        const user = (await pool.query('SELECT grade_scale, study_mode FROM users WHERE id = $1', [userId])).rows[0];
         return {
             windows: windows.map((w) => ({ weekday: w.weekday, start: w.start, end: w.end })),
             sessionMinutes: clock.sessionMinutes,
             dailyMaxMinutes: clock.dailyMaxMinutes,
             aiAuto: clock.aiAuto,
-            gradeScale: (await pool.query('SELECT grade_scale FROM users WHERE id = $1', [userId])).rows[0].grade_scale,
+            gradeScale: user.grade_scale,
+            studyMode: user.study_mode,
             aiAvailable: makeAiClient() !== null && hasAiAccess(account),
         };
     }
@@ -871,6 +874,10 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (body.gradeScale !== undefined) {
             if (!SCALES.includes(body.gradeScale)) return invalid(res, 'gradeScale');
             set('grade_scale', body.gradeScale);
+        }
+        if (body.studyMode !== undefined) {
+            if (!STUDY_MODES.includes(body.studyMode)) return invalid(res, 'studyMode');
+            set('study_mode', body.studyMode);
         }
         const client = await pool.connect();
         try {

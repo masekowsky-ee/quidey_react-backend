@@ -2787,3 +2787,8 @@ CREATE TABLE IF NOT EXISTS public.idempotency_keys (
     CONSTRAINT idempotency_keys_pkey PRIMARY KEY (user_id, key)
 );
 CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx ON public.idempotency_keys (created_at);
+
+-- 058: school or university mode of the study section (see migrations/058_study_mode.sql)
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS study_mode text NOT NULL DEFAULT 'school';
+ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_study_mode_check;
+ALTER TABLE public.users ADD CONSTRAINT users_study_mode_check CHECK (study_mode IN ('school', 'university'));
