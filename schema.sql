@@ -2792,3 +2792,16 @@ CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx ON public.idempotency
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS study_mode text NOT NULL DEFAULT 'school';
 ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_study_mode_check;
 ALTER TABLE public.users ADD CONSTRAINT users_study_mode_check CHECK (study_mode IN ('school', 'university'));
+
+-- 059: exam periods (see migrations/059_exam_periods.sql)
+CREATE TABLE IF NOT EXISTS public.exam_periods (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    starts_on date NOT NULL,
+    ends_on date NOT NULL,
+    created_at timestamp with time zone DEFAULT now(),
+    CONSTRAINT exam_periods_dates_check CHECK (ends_on >= starts_on)
+);
+CREATE INDEX IF NOT EXISTS exam_periods_user ON public.exam_periods (user_id);
+ALTER TABLE public.goals ADD COLUMN IF NOT EXISTS exam_period_id integer REFERENCES public.exam_periods(id) ON DELETE SET NULL;

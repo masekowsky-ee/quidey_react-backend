@@ -63,7 +63,7 @@ async function loadGoals(db, userId, { id = null, subjectId = null } = {}) {
     const goals = (await db.query(
         `SELECT id, subject_id, kind, name, to_char(due, 'YYYY-MM-DD') AS due, to_char(due_time, 'HH24:MI') AS due_time,
             plan_mode, status, freed_minutes, shape, grade::float8 AS grade, graded_at,
-            to_char(study_from, 'YYYY-MM-DD') AS study_from, to_char(study_to, 'YYYY-MM-DD') AS study_to, event_task_id,
+            to_char(study_from, 'YYYY-MM-DD') AS study_from, to_char(study_to, 'YYYY-MM-DD') AS study_to, event_task_id, exam_period_id,
             (SELECT archived FROM subjects WHERE subjects.id = goals.subject_id) AS subject_archived
         FROM goals WHERE ${where.join(' AND ')} ORDER BY due, id`,
         params
@@ -83,7 +83,7 @@ async function loadGoals(db, userId, { id = null, subjectId = null } = {}) {
                 id: g.id, subjectId: g.subject_id, kind: g.kind, name: g.name, due: g.due, dueTime: g.due_time,
                 planMode: g.plan_mode, status: g.status, freedMinutes: g.freed_minutes, shape: g.shape ?? null,
                 gradePoints: g.grade, gradedAt: g.graded_at,
-                studyFrom: g.study_from, studyTo: g.study_to, eventTaskId: g.event_task_id,
+                studyFrom: g.study_from, studyTo: g.study_to, eventTaskId: g.event_task_id, examPeriodId: g.exam_period_id,
                 subjectArchived: g.subject_archived,
             },
             parts: own.map((p) => ({
@@ -114,6 +114,7 @@ function goalView({ goal, parts, sessions }) {
         dueTime: goal.dueTime, planMode: goal.planMode, status: goal.status, shape: goal.shape ?? null,
         gradePoints: goal.gradePoints ?? null, gradedAt: goal.gradedAt ?? null,
         studyFrom: goal.studyFrom ?? null, studyTo: goal.studyTo ?? null, eventTaskId: goal.eventTaskId ?? null,
+        examPeriodId: goal.examPeriodId ?? null,
         parts: parts.map((p) => partView(p, sessions)),
         sessions: sessions.map((s) => ({
             taskId: s.taskId, partId: s.partId, due: s.date, dueTime: s.time,

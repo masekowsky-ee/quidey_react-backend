@@ -195,6 +195,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return (await db.query('SELECT * FROM subjects WHERE id = $1 AND user_id = $2', [id, userId])).rows[0] || null;
     }
 
+    // the user's exam period: its start day, or null when it is not theirs
+    async function periodStart(db, userId, id) {
+        if (id == null) return null;
+        return (await db.query(
+            `SELECT to_char(starts_on, 'YYYY-MM-DD') AS starts_on FROM exam_periods WHERE id = $1 AND user_id = $2`, [id, userId]
+        )).rows[0]?.starts_on ?? null;
+    }
+
     // the account's grade scale, and a goal as the app gets it: its grade in that scale
     const scaleOf = async (userId) => (await pool.query('SELECT grade_scale FROM users WHERE id = $1', [userId])).rows[0]?.grade_scale ?? 'points';
     const withGrade = (view, scale) => {
@@ -435,7 +443,15 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (!name) return invalid(res, 'name');
         if (!KINDS.includes(body.kind)) return invalid(res, 'kind');
         if (!MODES.includes(body.planMode)) return invalid(res, 'planMode');
-        const due = cleanDate(body.due);
+        // an exam period stands in for the date: the plan works back from its first day
+        let periodId = null;
+        let periodDue = null;
+        if (body.examPeriodId !== undefined && body.examPeriodId !== null) {
+            periodId = idParam(body.examPeriodId);
+            periodDue = await periodStart(pool, userId, periodId);
+            if (!periodDue) return notFound(res);
+        }
+        const due = body.due === undefined || body.due === null ? periodDue : cleanDate(body.due);
         if (!due) return invalid(res, 'due');
         let dueTime = null;
         if (body.dueTime !== undefined && body.dueTime !== null) {
@@ -479,9 +495,9 @@ module.exports = ({ pool, realtime, loadTask }) => {
         try {
             await client.query('BEGIN');
             goalId = (await client.query(
-                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-                [userId, subjectId, body.kind, name, due, dueTime, body.planMode, shape, window.from, window.to]
+                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to, exam_period_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+                [userId, subjectId, body.kind, name, due, dueTime, body.planMode, shape, window.from, window.to, periodId]
             )).rows[0].id;
             if (dateOnly) {
                 // the date goes into the calendar as an event of its own, kept in step by PATCH
@@ -520,7 +536,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
             FROM goals WHERE id = $1 AND user_id = $2`, [id, userId]
         )).rows[0];
         if (!current) return notFound(res);
-        const body = req.body || {};
+        let body = req.body || {};
         const sets = [];
         const params = [id, userId];
         const set = (column, value) => { params.push(value); sets.push(`${column} = $${params.length}`); };
@@ -561,6 +577,18 @@ module.exports = ({ pool, realtime, loadTask }) => {
             if (body.status === 'active' && current.status !== 'active' && await refuseOverLimit(pool, res, req.account, 'goals', { subjectId: current.subject_id })) return;
             set('status', body.status);
         }
+        let periodDue = null;
+        if (body.examPeriodId !== undefined) {
+            if (body.examPeriodId === null) set('exam_period_id', null);
+            else {
+                const periodId = idParam(body.examPeriodId);
+                periodDue = await periodStart(pool, userId, periodId);
+                if (!periodDue) return notFound(res);
+                set('exam_period_id', periodId);
+            }
+        }
+        // a new period moves the date to its start unless the request names a date
+        if (body.due === undefined && periodDue) body = { ...body, due: periodDue };
         if (body.due !== undefined) {
             const due = cleanDate(body.due);
             if (!due) return invalid(res, 'due');

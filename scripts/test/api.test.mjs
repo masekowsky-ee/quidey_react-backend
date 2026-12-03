@@ -5369,6 +5369,47 @@ describe("Lernen as school life: grades and averages", () => {
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "university");
     });
 
+    test("exam periods: own list, validation, cap, goals take the period's start as date, deleting keeps the goal", async () => {
+        const t = await setup("periodpia");
+        const P = `${S}/exam-periods`;
+        const tok = t.user.token;
+        const start = daysFromToday(30);
+        const made = await call("POST", P, { name: "Winter", startsOn: start, endsOn: daysFromToday(44) }, tok);
+        assert.equal(made.status, 201);
+        assert.deepEqual(Object.keys(made.data).sort(), ["endsOn", "id", "name", "startsOn"]);
+        for (const bad of [{ name: "" }, { name: "x", startsOn: "2027-13-01", endsOn: start }, { name: "x", startsOn: start, endsOn: daysFromToday(3) }]) {
+            assert.equal((await call("POST", P, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { endsOn: daysFromToday(2) }, tok)).status, 400);
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { name: "Winter 27" }, tok)).data.name, "Winter 27");
+        const other = await member("periodpete");
+        assert.equal((await call("GET", P, null, other.token)).data.length, 0);
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { name: "x" }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${P}/${made.data.id}`, null, other.token)).status, 404);
+
+        const goalBody = { subjectId: t.subject.id, kind: "exam", name: "Analysis", planMode: "days", parts: [{ name: "x", estimateMinutes: 60 }] };
+        assert.equal((await call("POST", `${S}/goals`, { ...goalBody, examPeriodId: made.data.id }, other.token)).status, 404);
+        const goal = await call("POST", `${S}/goals`, { ...goalBody, examPeriodId: made.data.id }, tok);
+        assert.equal(goal.status, 201, JSON.stringify(goal.data));
+        assert.equal(goal.data.due, start);
+        assert.equal(goal.data.examPeriodId, made.data.id);
+        const own = await call("POST", `${S}/goals`, { ...goalBody, name: "B", examPeriodId: made.data.id, due: daysFromToday(35) }, tok);
+        assert.equal(own.data.due, daysFromToday(35));
+        const free = await call("POST", `${S}/goals`, { ...goalBody, name: "C", due: daysFromToday(9) }, tok);
+        assert.equal(free.data.examPeriodId, null);
+        const moved = await call("PATCH", `${S}/goals/${free.data.id}`, { examPeriodId: made.data.id }, tok);
+        assert.equal(moved.data.due, start);
+        assert.equal((await call("PATCH", `${S}/goals/${free.data.id}`, { examPeriodId: 999999 }, tok)).status, 404);
+
+        assert.equal((await call("DELETE", `${P}/${made.data.id}`, null, tok)).status, 204);
+        const after = await call("GET", `${S}/goals/${goal.data.id}`, null, tok);
+        assert.equal(after.data.examPeriodId, null);
+        assert.equal(after.data.due, start);
+
+        for (let i = 0; i < 20; i++) assert.equal((await call("POST", P, { name: `P${i}`, startsOn: start, endsOn: start }, tok)).status, 201);
+        assert.equal((await call("POST", P, { name: "one more", startsOn: start, endsOn: start }, tok)).status, 403);
+    });
+
     test("the scale is the account's: marks in, the same points stored, shown back as marks", async () => {
         const t = await setup("gradegerd");
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.gradeScale, "points");
