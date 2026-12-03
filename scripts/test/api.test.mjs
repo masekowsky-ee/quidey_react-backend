@@ -5562,7 +5562,7 @@ describe("AI: plan an exam from its date and topics", () => {
         const subject = await subjectOf(gus);
         const other = await freeUser("examgustwo");
         const body = { subjectId: subject.id, due: daysFromToday(10), topics: ["A"] };
-        for (const bad of [{ ...body, topics: [] }, { ...body, topics: Array(41).fill("x") }, { ...body, topics: ["x".repeat(201)] }, { ...body, name: " " }]) {
+        for (const bad of [{ ...body, topics: [] }, { ...body, topics: Array(40).fill("x") }, { ...body, topics: ["x".repeat(201)] }, { ...body, name: " " }]) {
             assert.equal((await call("POST", "/api/ai/plan-exam", bad, gus.token)).status, 400, JSON.stringify(bad));
         }
         assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, due: "2020-01-01" }, gus.token)).data.code, "due_in_past");
@@ -5570,6 +5570,26 @@ describe("AI: plan an exam from its date and topics", () => {
         assert.equal((await call("POST", "/api/ai/plan-exam", body, other.token)).status, 404);
         assert.equal((await call("GET", "/api/ai/quota", null, gus.token)).data.examPlan.used, 0);
         assert.equal((await call("GET", "/api/ai/quota", null, other.token)).data.examPlan.used, 0);
+    });
+
+    test("the sheet's choices are kept: mode, time, study window, shape, no review; 39 topics fit", async () => {
+        const jo = await freeUser("examjo");
+        const subject = await subjectOf(jo);
+        const r = await call("POST", "/api/ai/plan-exam", {
+            subjectId: subject.id, due: daysFromToday(20), topics: ["A"], planMode: "days", dueTime: "09:30",
+            studyFrom: daysFromToday(2), studyTo: daysFromToday(15), shape: "star", review: false,
+        }, jo.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.equal(r.data.planned, true);
+        const g = r.data.goal;
+        assert.deepEqual([g.planMode, g.dueTime, g.studyFrom, g.studyTo, g.shape], ["days", "09:30", daysFromToday(2), daysFromToday(15), "star"]);
+        assert.equal(g.parts.some(p => p.role === "review"), false);
+        const bad = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["A"], dueTime: "25:00" }, jo.token);
+        assert.equal(bad.status, 400);
+        assert.equal((await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["A"], review: "no" }, jo.token)).status, 400);
+        const many = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: Array.from({ length: 39 }, (_, i) => `T${i}`), name: "Viele" }, jo.token);
+        assert.equal(many.status, 201, JSON.stringify(many.data));
+        assert.equal(many.data.goal.parts.at(-1).role, "review");
     });
 
     test("a failed AI answer gives the plan back; the fourth of the month is refused", async () => {

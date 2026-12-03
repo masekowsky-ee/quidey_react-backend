@@ -53,23 +53,26 @@ async function take(db, userId, kind, max = DAILY[kind]) {
     return { ok, used: ok ? row.used : row.before ?? max, max, day: row.day, resetsAt: row.resets_at };
 }
 
-// today and this month in the account's time zone: { day, month_start, resets_at (next month starts) }
+// today and this month in the account's time zone: { day, month_start, month_end (next month's first day), resets_at }
 const MONTH_SQL = `
     SELECT local.day, date_trunc('month', local.day::timestamp)::date AS month_start,
+           (date_trunc('month', local.day::timestamp) + interval '1 month')::date AS month_end,
            (date_trunc('month', local.day::timestamp) + interval '1 month') AT TIME ZONE local.tz AS resets_at
     FROM (SELECT (now() AT TIME ZONE COALESCE(timezone, 'Europe/Berlin'))::date AS day,
                  COALESCE(timezone, 'Europe/Berlin') AS tz
           FROM users WHERE id = $1) AS local`;
 
-// Like take, but max per calendar month: the month's daily rows added up, today's row booked.
-// One statement: earlier days can't change under us, and ON CONFLICT re-checks today's row locked,
-// so two requests at once can't both get the last one.
+// Like take, but max per calendar month: the month's other daily rows added up, today's row booked.
+// Other days include later ones (left by a time zone change). One statement: other days aren't booked
+// meanwhile (only today is), and ON CONFLICT re-checks today's row locked, so two requests at once
+// can't both get the last one.
 async function takeMonthly(db, userId, kind, max) {
     const { rows } = await db.query(`
         WITH month AS (${MONTH_SQL}),
         earlier AS (
             SELECT COALESCE(sum(daily_quota.used), 0)::int AS used FROM daily_quota, month
-            WHERE daily_quota.user_id = $1 AND daily_quota.kind = $2 AND daily_quota.day >= month.month_start AND daily_quota.day < month.day
+            WHERE daily_quota.user_id = $1 AND daily_quota.kind = $2 AND daily_quota.day >= month.month_start
+                AND daily_quota.day < month.month_end AND daily_quota.day <> month.day
         ),
         booked AS (
             INSERT INTO daily_quota (user_id, day, kind, used)
@@ -96,7 +99,7 @@ async function examPlanStatus(db, account, userId) {
     const { rows: [row] } = await db.query(`
         WITH month AS (${MONTH_SQL}), today AS (${DAY_SQL})
         SELECT month.resets_at AS month_resets_at, today.resets_at AS day_resets_at,
-            (SELECT COALESCE(sum(used), 0)::int FROM daily_quota WHERE user_id = $1 AND kind = 'exam_plan' AND day BETWEEN month.month_start AND month.day) AS month_used,
+            (SELECT COALESCE(sum(used), 0)::int FROM daily_quota WHERE user_id = $1 AND kind = 'exam_plan' AND day >= month.month_start AND day < month.month_end) AS month_used,
             (SELECT COALESCE(sum(used), 0)::int FROM daily_quota WHERE user_id = $1 AND kind = 'exam_plan' AND day = month.day) AS day_used
         FROM month, today`, [userId]);
     return hasPro(account)

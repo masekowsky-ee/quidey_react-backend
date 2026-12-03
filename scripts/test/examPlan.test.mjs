@@ -8,9 +8,10 @@ const require = createRequire(import.meta.url);
 const { readExamRequest, cleanExamParts } = require("../../ai.js");
 const { modelFor } = require("../../utils/ai.js");
 
-test("topics: 1 to 40, each a non-empty line of up to 200 characters", () => {
+test("topics: 1 to 39 (the review part makes 40), each a non-empty line of up to 200 characters", () => {
     assert.deepEqual(readExamRequest({ topics: ["  Integrale ", "Ableitungen\n2"] }), { topics: ["Integrale", "Ableitungen 2"], name: null });
-    for (const topics of [undefined, [], Array(41).fill("x"), [""], ["  "], [5], ["x".repeat(201)]]) {
+    assert.equal(readExamRequest({ topics: Array(39).fill("x") }).topics.length, 39);
+    for (const topics of [undefined, [], Array(40).fill("x"), [""], ["  "], [5], ["x".repeat(201)]]) {
         assert.equal(readExamRequest({ topics }).field, "topics", JSON.stringify(topics));
     }
     assert.equal(readExamRequest(undefined).field, "topics");

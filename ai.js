@@ -242,10 +242,10 @@ function cleanScan(raw, wants) {
 }
 
 // ---------- planning an exam from its date and topics ----------
-const EXAM_TOPICS_MAX = 40;
+// a goal has at most 40 parts (study.js MAX_PARTS) and an exam gets a review part on top
+const EXAM_TOPICS_MAX = 39;
 const EXAM_TOPIC_LENGTH = 200;
-// the goal gets a review part on top, and a goal has at most 40 parts (study.js)
-const EXAM_PARTS_MAX = EXAM_TOPICS_MAX - 1;
+const EXAM_PARTS_MAX = EXAM_TOPICS_MAX;
 
 const EXAM_PLAN_SCHEMA = {
     type: "object",
@@ -310,8 +310,9 @@ module.exports = function aiRouter({ pool, study }) {
         });
     });
 
-    //   POST /api/ai/plan-exam { subjectId, due (YYYY-MM-DD), topics: [string] (1..40, ≤ 200 characters), name?, examPeriodId? }
-    //        → 201 { goal, examPlan }: the AI orders the topics and estimates their minutes, the goal (an
+    //   POST /api/ai/plan-exam { subjectId, due (YYYY-MM-DD), topics: [string] (1..39, ≤ 200 characters), name?, examPeriodId?,
+    //        planMode?, dueTime?, studyFrom?, studyTo?, shape?, review? (false: no review part) }
+    //        → 201 { goal, planned (false: the planner refused, the goal is unplanned), examPlan }: the AI orders the topics and estimates their minutes, the goal (an
     //        exam, with its review part) is made like POST /api/tester/study/goals and planned like its
     //        POST /replan. Everybody with app access: free 3 a month on the cheaper model, Pro 10 a day
     //        (utils/quota.js takeExamPlan, 429 QUOTA_REACHED when none is left); given back when the AI
@@ -319,7 +320,7 @@ module.exports = function aiRouter({ pool, study }) {
     router.post("/plan-exam", async (req, res) => {
         const userId = req.user.userId;
         const input = readExamRequest(req.body);
-        if (input.field) return res.status(400).json({ error: "Up to 40 topics of up to 200 characters", code: "INVALID_INPUT", field: input.field });
+        if (input.field) return res.status(400).json({ error: "Up to 39 topics of up to 200 characters", code: "INVALID_INPUT", field: input.field });
         const body = req.body;
         const subjectId = Number(body.subjectId);
         const { rows: [me] } = await pool.query(
@@ -327,11 +328,14 @@ module.exports = function aiRouter({ pool, study }) {
                 EXISTS (SELECT 1 FROM study_windows WHERE user_id = users.id) AS has_windows,
                 (SELECT name FROM subjects WHERE id = $2 AND user_id = users.id) AS subject
             FROM users WHERE id = $1`, [userId, Number.isInteger(subjectId) && subjectId > 0 && subjectId <= 2147483647 ? subjectId : null]);
+        if (body.review !== undefined && typeof body.review !== "boolean") return res.status(400).json({ error: "Invalid review", code: "INVALID_INPUT", field: "review" });
+        // what the user chose in the sheet goes to prepareGoal as POST /goals would get it (checked there)
         const goalBody = (parts) => ({
             subjectId: body.subjectId, due: body.due, examPeriodId: body.examPeriodId, kind: "exam",
+            dueTime: body.dueTime, studyFrom: body.studyFrom, studyTo: body.studyTo, shape: body.shape,
             name: input.name || `${me.subject ?? ""} ${me.language === "en" ? "exam" : "Klausur"}`.trim(),
-            // the GoalSheet's default: timed sessions when study times are set, else whole days
-            planMode: me.has_windows ? "slots" : "days",
+            // when not sent, the GoalSheet's default: timed sessions when study times are set, else whole days
+            planMode: body.planMode ?? (me.has_windows ? "slots" : "days"),
             parts: parts.map(part => ({ name: part.name, estimateMinutes: part.minutes, estimateSource: "ai" })),
         });
         const check = await study.prepareGoal(userId, req.account, goalBody(input.topics.map(name => ({ name, minutes: 60 }))));
@@ -363,14 +367,18 @@ module.exports = function aiRouter({ pool, study }) {
             if (err instanceof AiError) return aiErrorResponse(res, err);
             throw err;
         }
-        const goalId = await study.insertGoal(userId, prepared.goal);
+        // review: false leaves out the review part prepareGoal adds to an exam (the sheet's "remove review")
+        const goal = body.review === false ? { ...prepared.goal, parts: prepared.goal.parts.filter(part => part.role !== "review") } : prepared.goal;
+        const goalId = await study.insertGoal(userId, goal);
+        let planned = true;
         try {
             await study.applyPlan(userId);
         } catch (err) {
             // the goal is there either way; its sessions come with the next replan
             if (!(err instanceof study.PlanInputError)) throw err;
+            planned = false;
         }
-        res.status(201).json({ goal: await study.goalDetail(userId, goalId), examPlan: await quota.examPlanStatus(pool, req.account, userId) });
+        res.status(201).json({ goal: await study.goalDetail(userId, goalId), planned, examPlan: await quota.examPlanStatus(pool, req.account, userId) });
     });
 
     //   POST /api/ai/assistant { messages: [{ role: 'user' | 'assistant', content }], language: 'de' | 'en' }

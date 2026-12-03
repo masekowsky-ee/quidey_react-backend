@@ -131,6 +131,18 @@ test("a day of last month doesn't count; two at once can't both get the last one
     }
 });
 
+test("a row of a later day this month (time zone changed) counts too", { skip: NO_DB }, async () => {
+    const free = { is_pro: false };
+    const first = await quota.takeExamPlan(db, free, uid);
+    // another day of this month than today, after it when there is one
+    const { rows: [{ other }] } = await db.query(`SELECT CASE WHEN $1::date + 1 < (date_trunc('month', $1::date) + interval '1 month')::date
+        THEN $1::date + 1 ELSE date_trunc('month', $1::date)::date END AS other`, [first.day]);
+    await db.query("INSERT INTO daily_quota (user_id, day, kind, used) VALUES ($1, $2, 'exam_plan', 2)", [uid, other]);
+    const over = await quota.takeExamPlan(db, free, uid);
+    assert.deepEqual([over.ok, over.used], [false, 3]);
+    assert.equal((await quota.examPlanStatus(db, free, uid)).used, 3);
+});
+
 test("Pro: ten exam plans a day", { skip: NO_DB }, async () => {
     const pro = { is_pro: true };
     for (let i = 1; i <= 10; i++) assert.equal((await quota.takeExamPlan(db, pro, uid)).ok, true);
