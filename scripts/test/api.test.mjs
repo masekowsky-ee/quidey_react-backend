@@ -5352,6 +5352,23 @@ describe("Lernen as school life: grades and averages", () => {
         assert.deepEqual((await t.subjects())[0].other, { avg: 13, n: 1 });
     });
 
+    test("study mode: school by default, university round-trips, bad values are refused, a PUT without it keeps it", async () => {
+        const t = await setup("modemia");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "school");
+        const set = await call("PUT", `${S}/settings`, { studyMode: "university" }, t.user.token);
+        assert.equal(set.status, 200);
+        assert.equal(set.data.studyMode, "university");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "university");
+        for (const bad of ["college", "", null, 1]) {
+            const r = await call("PUT", `${S}/settings`, { studyMode: bad }, t.user.token);
+            assert.equal(r.status, 400, JSON.stringify(bad));
+            assert.equal(r.data.code, "invalid_input");
+        }
+        const other = await call("PUT", `${S}/settings`, { gradeScale: "marks" }, t.user.token);
+        assert.equal(other.data.studyMode, "university");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "university");
+    });
+
     test("the scale is the account's: marks in, the same points stored, shown back as marks", async () => {
         const t = await setup("gradegerd");
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.gradeScale, "points");
