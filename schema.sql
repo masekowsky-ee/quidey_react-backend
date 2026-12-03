@@ -2805,3 +2805,7 @@ CREATE TABLE IF NOT EXISTS public.exam_periods (
 );
 CREATE INDEX IF NOT EXISTS exam_periods_user ON public.exam_periods (user_id);
 ALTER TABLE public.goals ADD COLUMN IF NOT EXISTS exam_period_id integer REFERENCES public.exam_periods(id) ON DELETE SET NULL;
+
+-- 060: exam_plan quota kind (see migrations/060_exam_plan_quota.sql)
+ALTER TABLE public.daily_quota DROP CONSTRAINT IF EXISTS daily_quota_kind_check;
+ALTER TABLE public.daily_quota ADD CONSTRAINT daily_quota_kind_check CHECK ((kind = ANY (ARRAY['scan'::text, 'ai_line'::text, 'assistant'::text, 'exam_plan'::text])));

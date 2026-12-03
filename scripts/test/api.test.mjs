@@ -40,6 +40,7 @@ const AI_FAKE = {
         color: "blue", eventType: "school", remindersMinutesBefore: [15, 99999], priority: null,
     },
     "homework-minutes": { minutes: 45 },
+    "plan-exam": { parts: [{ name: "Grenzwerte", minutes: 5 }, { name: "Integrale", minutes: 5000 }, { name: " ", minutes: 60 }, { name: "Reihen", minutes: 90 }] },
     scan: {
         plan: {
             name: "Biologie Klausur", kind: "exam", due: "2099-03-02", subject: "Biologie",
@@ -5520,6 +5521,79 @@ describe("trial version: all features with the free plan's limits, chosen on the
         const me = (await call("GET", "/api/me", null, bea.token)).data;
         assert.equal(me.limits, null);
         for (let i = 0; i < 11; i++) assert.equal((await newTask(bea, i)).status, 201);
+    });
+});
+
+describe("AI: plan an exam from its date and topics", () => {
+    const S = "/api/tester/study";
+    // a tester without Pro: app access, no AI access
+    const freeUser = async (name) => {
+        const user = await member(name, { pro: false });
+        await sql("UPDATE users SET is_tester = true WHERE id = $1", [user.id]);
+        return user;
+    };
+    const subjectOf = async (user) => (await call("POST", `${S}/subjects`, { name: "Mathe" }, user.token)).data;
+
+    test("a free account plans an exam: goal with the AI's parts and a review, planned, one of three a month used", async () => {
+        const fay = await freeUser("examfay");
+        const before = await call("GET", "/api/ai/quota", null, fay.token);
+        assert.equal(before.data.available, false);
+        assert.equal(before.data.examPlan.available, true);
+        assert.equal(before.data.examPlan.max, 3);
+        assert.equal(before.data.examPlan.used, 0);
+        assert.equal(before.data.examPlan.period, "month");
+        const subject = await subjectOf(fay);
+        const r = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["Grenzwerte", "Integrale", "Reihen"] }, fay.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        const { goal } = r.data;
+        assert.deepEqual([goal.kind, goal.name, goal.due, goal.planMode, goal.subjectId], ["exam", "Mathe Klausur", daysFromToday(20), "days", subject.id]);
+        assert.deepEqual(goal.parts.map(p => [p.name, p.estimateMinutes, p.estimateSource, p.role]), [
+            ["Grenzwerte", 15, "ai", "part"], ["Integrale", 1200, "ai", "part"], ["Reihen", 90, "ai", "part"],
+            ["Wiederholung", goal.parts[3].estimateMinutes, "default", "review"],
+        ]);
+        assert.equal(r.data.examPlan.used, 1);
+        const sessions = await sql("SELECT count(*)::int AS n FROM tasks JOIN goal_parts ON goal_parts.id = tasks.goal_part_id WHERE goal_parts.goal_id = $1", [goal.id]);
+        assert.ok(sessions[0].n > 0, "the plan was written");
+        assert.deepEqual(await call("GET", `${S}/goals/${goal.id}`, null, fay.token).then(g => g.data.parts.length), 4);
+    });
+
+    test("checked before the AI: bad input, somebody else's subject, a past date cost nothing", async () => {
+        const gus = await freeUser("examgus");
+        const subject = await subjectOf(gus);
+        const other = await freeUser("examgustwo");
+        const body = { subjectId: subject.id, due: daysFromToday(10), topics: ["A"] };
+        for (const bad of [{ ...body, topics: [] }, { ...body, topics: Array(41).fill("x") }, { ...body, topics: ["x".repeat(201)] }, { ...body, name: " " }]) {
+            assert.equal((await call("POST", "/api/ai/plan-exam", bad, gus.token)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, due: "2020-01-01" }, gus.token)).data.code, "due_in_past");
+        assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, due: "morgen" }, gus.token)).status, 400);
+        assert.equal((await call("POST", "/api/ai/plan-exam", body, other.token)).status, 404);
+        assert.equal((await call("GET", "/api/ai/quota", null, gus.token)).data.examPlan.used, 0);
+        assert.equal((await call("GET", "/api/ai/quota", null, other.token)).data.examPlan.used, 0);
+    });
+
+    test("a failed AI answer gives the plan back; the fourth of the month is refused", async () => {
+        const hal = await freeUser("examhal");
+        const subject = await subjectOf(hal);
+        const body = { subjectId: subject.id, due: daysFromToday(10), topics: ["A"] };
+        const failed = await call("POST", "/api/ai/plan-exam", { ...body, topics: ["AI_FAIL"] }, hal.token);
+        assert.equal(failed.status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, hal.token)).data.examPlan.used, 0);
+        for (let i = 0; i < 3; i++) assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, name: `E${i}` }, hal.token)).status, 201);
+        const fourth = await call("POST", "/api/ai/plan-exam", { ...body, name: "E4" }, hal.token);
+        assert.equal(fourth.status, 429);
+        assert.deepEqual([fourth.data.code, fourth.data.kind, fourth.data.period, fourth.data.max], ["QUOTA_REACHED", "examPlan", "month", 3]);
+    });
+
+    test("Pro: ten a day; an exam period stands in for the date", async () => {
+        const ida = await member("examida");
+        assert.deepEqual((await call("GET", "/api/ai/quota", null, ida.token)).data.examPlan.max, 10);
+        const subject = await subjectOf(ida);
+        const period = (await call("POST", `${S}/exam-periods`, { name: "Winter", startsOn: daysFromToday(30), endsOn: daysFromToday(40) }, ida.token)).data;
+        const r = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, examPeriodId: period.id, topics: ["Lineare Algebra"], name: "LA" }, ida.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.deepEqual([r.data.goal.name, r.data.goal.due, r.data.goal.examPeriodId], ["LA", daysFromToday(30), period.id]);
+        assert.deepEqual([r.data.examPlan.used, r.data.examPlan.period], [1, "day"]);
     });
 });
 

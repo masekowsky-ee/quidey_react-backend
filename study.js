@@ -12,7 +12,7 @@ const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
 const { STUDY_MODES } = require('./utils/studyMode');
 const { SCALES, toPoints, fromPoints, average } = require('./utils/grades');
-const { refuseOverLimit } = require('./utils/limits');
+const { refuseOverLimit, limitReached } = require('./utils/limits');
 const {
     getClock, loadSessions, loadGoals, goalView, goalProgress, loadPlanInput, statusOf, inputHash, ACTIVE_GOAL_SQL, isEnded,
 } = require('./utils/studyLoad');
@@ -436,33 +436,36 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return out;
     }
 
-    router.post('/goals', async (req, res) => {
-        const userId = req.user.userId;
-        const body = req.body || {};
+    // A new goal from a request body, checked (the free plan's limits too): { goal } to hand to
+    // insertGoal, or { status, body } to answer with. POST /goals and the AI's "Plan an exam" (ai.js).
+    async function prepareGoal(userId, account, body) {
+        const refuse = (status, code, error) => ({ status, body: { error, code } });
+        const bad = (field) => refuse(400, 'invalid_input', `Invalid ${field}`);
         const name = cleanName(body.name, 200);
-        if (!name) return invalid(res, 'name');
-        if (!KINDS.includes(body.kind)) return invalid(res, 'kind');
-        if (!MODES.includes(body.planMode)) return invalid(res, 'planMode');
+        if (!name) return bad('name');
+        if (!KINDS.includes(body.kind)) return bad('kind');
+        if (!MODES.includes(body.planMode)) return bad('planMode');
         // an exam period stands in for the date: the plan works back from its first day
         let periodId = null;
         let periodDue = null;
         if (body.examPeriodId !== undefined && body.examPeriodId !== null) {
             periodId = idParam(body.examPeriodId);
             periodDue = await periodStart(pool, userId, periodId);
-            if (!periodDue) return notFound(res);
+            if (!periodDue) return refuse(404, 'not_found', 'Not found');
         }
         const due = body.due === undefined || body.due === null ? periodDue : cleanDate(body.due);
-        if (!due) return invalid(res, 'due');
+        if (!due) return bad('due');
         let dueTime = null;
         if (body.dueTime !== undefined && body.dueTime !== null) {
-            if (typeof body.dueTime !== 'string' || !TIME.test(body.dueTime)) return invalid(res, 'dueTime');
+            if (typeof body.dueTime !== 'string' || !TIME.test(body.dueTime)) return bad('dueTime');
             dueTime = body.dueTime;
         }
         let shape = body.shape === undefined ? null : cleanShape(body.shape);
-        if (shape === undefined) return invalid(res, 'shape');
+        if (shape === undefined) return bad('shape');
         const subjectId = idParam(body.subjectId);
-        if (!(await ownedSubject(pool, userId, subjectId))) return notFound(res);
-        if (await refuseOverLimit(pool, res, req.account, 'goals', { subjectId })) return;
+        if (!(await ownedSubject(pool, userId, subjectId))) return refuse(404, 'not_found', 'Not found');
+        const reached = await limitReached(pool, account, 'goals', { subjectId });
+        if (reached) return { status: 403, body: { error: `The free plan has room for ${reached.max} goals`, code: 'LIMIT_REACHED', ...reached } };
         if (body.shape === undefined) {
             const used = new Set((await pool.query(
                 "SELECT shape FROM goals WHERE subject_id = $1 AND user_id = $2 AND status = 'active'", [subjectId, userId]
@@ -470,19 +473,19 @@ module.exports = ({ pool, realtime, loadTask }) => {
             shape = SHAPES.find((s) => !used.has(s)) ?? SHAPES[0];
         }
         const window = cleanWindow(body.studyFrom ?? null, body.studyTo ?? null);
-        if (!window) return invalid(res, 'studyFrom');
-        if (!Array.isArray(body.parts)) return invalid(res, 'parts');
+        if (!window) return bad('studyFrom');
+        if (!Array.isArray(body.parts)) return bad('parts');
         const dateOnly = body.planMode === 'none';
         if (dateOnly ? body.parts.length > 0 : body.parts.length === 0) {
-            return fail(res, 400, dateOnly ? 'invalid_input' : 'no_parts', dateOnly ? 'A goal that is only a date has no parts' : 'A goal needs at least one part');
+            return dateOnly ? refuse(400, 'invalid_input', 'A goal that is only a date has no parts') : refuse(400, 'no_parts', 'A goal needs at least one part');
         }
         const parts = cleanParts(body.parts);
-        if (!parts) return invalid(res, 'parts');
+        if (!parts) return bad('parts');
         const exam = body.kind === 'exam';
-        if (parts.length + (exam ? 1 : 0) > MAX_PARTS) return invalid(res, 'parts');
+        if (parts.length + (exam ? 1 : 0) > MAX_PARTS) return bad('parts');
         const clock = await getClock(pool, userId);
-        if (due < clock.today) return fail(res, 400, 'due_in_past', 'The due date is in the past');
-        if (window.to && window.to < clock.today) return invalid(res, 'studyTo');
+        if (due < clock.today) return refuse(400, 'due_in_past', 'The due date is in the past');
+        if (window.to && window.to < clock.today) return bad('studyTo');
 
         if (exam && !dateOnly) {
             const lang = (await pool.query('SELECT language FROM users WHERE id = $1', [userId])).rows[0].language;
@@ -490,6 +493,12 @@ module.exports = ({ pool, realtime, loadTask }) => {
                 name: lang === 'en' ? 'Review' : 'Wiederholung', estimate: reviewMinutes(parts.map((p) => p.estimate)), source: 'default', role: 'review',
             });
         }
+        return { goal: { subjectId, kind: body.kind, name, due, dueTime, planMode: body.planMode, shape, window, periodId, parts } };
+    }
+
+    // Writes a goal from prepareGoal with its parts (and, for "only a date", its calendar event): its id.
+    async function insertGoal(userId, goal) {
+        const { subjectId, name, due, dueTime, window, parts } = goal;
         const client = await pool.connect();
         let goalId;
         try {
@@ -497,9 +506,9 @@ module.exports = ({ pool, realtime, loadTask }) => {
             goalId = (await client.query(
                 `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to, exam_period_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-                [userId, subjectId, body.kind, name, due, dueTime, body.planMode, shape, window.from, window.to, periodId]
+                [userId, subjectId, goal.kind, name, due, dueTime, goal.planMode, goal.shape, window.from, window.to, goal.periodId]
             )).rows[0].id;
-            if (dateOnly) {
+            if (goal.planMode === 'none') {
                 // the date goes into the calendar as an event of its own, kept in step by PATCH
                 const color = (await client.query('SELECT color FROM subjects WHERE id = $1', [subjectId])).rows[0]?.color ?? null;
                 const eventId = (await client.query(
@@ -523,6 +532,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
         } finally {
             client.release();
         }
+        return goalId;
+    }
+
+    router.post('/goals', async (req, res) => {
+        const userId = req.user.userId;
+        const prepared = await prepareGoal(userId, req.account, req.body || {});
+        if (!prepared.goal) return res.status(prepared.status).json(prepared.body);
+        const goalId = await insertGoal(userId, prepared.goal);
         res.status(201).json(await goalDetail(userId, goalId));
     });
 
@@ -964,8 +981,67 @@ module.exports = ({ pool, realtime, loadTask }) => {
         }
     });
 
-    // All or nothing: the plan is computed again inside the transaction; when it is not the one
-    // the preview showed (inputHash), nothing changes and the fresh preview comes back with 409.
+    // Writes the plan, all or nothing: computed again inside the transaction. With a hash (POST /replan:
+    // the preview's inputHash) nothing changes when the plan is not that one: { stale: fresh preview };
+    // without one (a goal just made by the AI) the plan as it is now. → { ok } | { stale } | { badMoves }.
+    // Throws PlanInputError when the planner refuses its input.
+    async function applyPlan(userId, { hash = null, moves = [] } = {}) {
+        const outcome = await inTransaction(async (client) => {
+            // two applies (or an apply and a goal edit) take turns; the sessions can't change under us
+            await client.query(`SELECT id FROM goals WHERE user_id = $1 AND ${ACTIVE_GOAL_SQL} ORDER BY id FOR UPDATE OF goals`, [userId]);
+            await client.query(
+                `SELECT tasks.id FROM tasks
+                JOIN goal_parts ON goal_parts.id = tasks.goal_part_id
+                JOIN goals ON goals.id = goal_parts.goal_id
+                WHERE tasks.user_id = $1 AND goals.user_id = $1 AND ${ACTIVE_GOAL_SQL}
+                ORDER BY tasks.id FOR UPDATE OF tasks`,
+                [userId]
+            );
+            const current = await currentPlan(client, userId);
+            if (hash !== null && current.hash !== hash) throw new Rollback({ stale: current.preview });
+
+            const gone = current.sessions.filter((s) => s.status !== 'kept').map((s) => s.taskId);
+            if (gone.length) {
+                // a missed session with a note, group, collection or share is kept as a plain task, the
+                // rest goes (ruling 28; a replaceable one with an attachment is already 'kept')
+                await client.query(
+                    `UPDATE tasks SET goal_part_id = NULL, plan_pinned = false
+                    WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND ${ATTACHED}`,
+                    [gone, userId]
+                );
+                await client.query(`DELETE FROM tasks WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND NOT ${ATTACHED}`, [gone, userId]);
+            }
+            const colors = new Map((await client.query(
+                'SELECT id, color FROM subjects WHERE user_id = $1', [userId]
+            )).rows.map((r) => [r.id, r.color]));
+            const parts = new Map(current.goals.flatMap(({ goal, parts: list }) => list.map((p) => [p.id, { name: p.name, color: colors.get(goal.subjectId) ?? null }])));
+            // a session moved in the preview goes where it was put, pinned: the next replan leaves it there
+            if (moves.some((m) => m.key >= current.result.sessions.length)) throw new Rollback({ badMoves: true });
+            const moved = new Map(moves.map((m) => [m.key, m]));
+            const rows = current.result.sessions.map((s, key) => {
+                const m = moved.get(key);
+                return { ...s, ...parts.get(s.partId), ...(m ? { date: m.date, time: m.time, pinned: true } : { pinned: false }) };
+            });
+            if (rows.length) {
+                await client.query(
+                    `INSERT INTO tasks (kind, user_id, name, color, due, due_time, duration_minutes, goal_part_id, plan_pinned, reminders)
+                    SELECT 'task', $1, name, color, due, due_time, minutes, part_id, pinned, '{}'
+                    FROM unnest($2::text[], $3::text[], $4::date[], $5::time[], $6::int[], $7::int[], $8::boolean[])
+                        AS s(name, color, due, due_time, minutes, part_id, pinned)`,
+                    [userId, rows.map((r) => r.name), rows.map((r) => r.color), rows.map((r) => r.date),
+                        rows.map((r) => r.time), rows.map((r) => r.minutes), rows.map((r) => r.partId), rows.map((r) => r.pinned)]
+                );
+            }
+            // only the goals just planned (goals of an archived subject keep theirs)
+            await client.query('UPDATE goals SET freed_minutes = 0, behind_notified_minutes = 0 WHERE user_id = $1 AND id = ANY($2::int[])', [userId, current.goals.map((g) => g.goal.id)]);
+            return { ok: true };
+        });
+        if (outcome.ok) changed(userId);
+        return outcome;
+    }
+
+    // All or nothing; when the plan is not the one the preview showed (inputHash), nothing changes
+    // and the fresh preview comes back with 409.
     router.post('/replan', async (req, res) => {
         const userId = req.user.userId;
         const hash = req.body && req.body.inputHash;
@@ -974,62 +1050,12 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (!moves) return invalid(res, 'moves');
         let outcome;
         try {
-            outcome = await inTransaction(async (client) => {
-                // two applies (or an apply and a goal edit) take turns; the sessions can't change under us
-                await client.query(`SELECT id FROM goals WHERE user_id = $1 AND ${ACTIVE_GOAL_SQL} ORDER BY id FOR UPDATE OF goals`, [userId]);
-                await client.query(
-                    `SELECT tasks.id FROM tasks
-                    JOIN goal_parts ON goal_parts.id = tasks.goal_part_id
-                    JOIN goals ON goals.id = goal_parts.goal_id
-                    WHERE tasks.user_id = $1 AND goals.user_id = $1 AND ${ACTIVE_GOAL_SQL}
-                    ORDER BY tasks.id FOR UPDATE OF tasks`,
-                    [userId]
-                );
-                const current = await currentPlan(client, userId);
-                if (current.hash !== hash) throw new Rollback({ stale: current.preview });
-
-                const gone = current.sessions.filter((s) => s.status !== 'kept').map((s) => s.taskId);
-                if (gone.length) {
-                    // a missed session with a note, group, collection or share is kept as a plain task, the
-                    // rest goes (ruling 28; a replaceable one with an attachment is already 'kept')
-                    await client.query(
-                        `UPDATE tasks SET goal_part_id = NULL, plan_pinned = false
-                        WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND ${ATTACHED}`,
-                        [gone, userId]
-                    );
-                    await client.query(`DELETE FROM tasks WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND NOT ${ATTACHED}`, [gone, userId]);
-                }
-                const colors = new Map((await client.query(
-                    'SELECT id, color FROM subjects WHERE user_id = $1', [userId]
-                )).rows.map((r) => [r.id, r.color]));
-                const parts = new Map(current.goals.flatMap(({ goal, parts: list }) => list.map((p) => [p.id, { name: p.name, color: colors.get(goal.subjectId) ?? null }])));
-                // a session moved in the preview goes where it was put, pinned: the next replan leaves it there
-                if (moves.some((m) => m.key >= current.result.sessions.length)) throw new Rollback({ badMoves: true });
-                const moved = new Map(moves.map((m) => [m.key, m]));
-                const rows = current.result.sessions.map((s, key) => {
-                    const m = moved.get(key);
-                    return { ...s, ...parts.get(s.partId), ...(m ? { date: m.date, time: m.time, pinned: true } : { pinned: false }) };
-                });
-                if (rows.length) {
-                    await client.query(
-                        `INSERT INTO tasks (kind, user_id, name, color, due, due_time, duration_minutes, goal_part_id, plan_pinned, reminders)
-                        SELECT 'task', $1, name, color, due, due_time, minutes, part_id, pinned, '{}'
-                        FROM unnest($2::text[], $3::text[], $4::date[], $5::time[], $6::int[], $7::int[], $8::boolean[])
-                            AS s(name, color, due, due_time, minutes, part_id, pinned)`,
-                        [userId, rows.map((r) => r.name), rows.map((r) => r.color), rows.map((r) => r.date),
-                            rows.map((r) => r.time), rows.map((r) => r.minutes), rows.map((r) => r.partId), rows.map((r) => r.pinned)]
-                    );
-                }
-                // only the goals just planned (goals of an archived subject keep theirs)
-                await client.query('UPDATE goals SET freed_minutes = 0, behind_notified_minutes = 0 WHERE user_id = $1 AND id = ANY($2::int[])', [userId, current.goals.map((g) => g.goal.id)]);
-                return { ok: true };
-            });
+            outcome = await applyPlan(userId, { hash, moves });
         } catch (err) {
             return planInputFailed(res, err);
         }
         if (outcome.badMoves) return invalid(res, 'moves');
         if (outcome.stale) return res.status(409).json({ error: 'The plan has changed', code: 'plan_changed', preview: outcome.stale });
-        changed(userId);
         res.json({ ok: true });
     });
 
@@ -1241,5 +1267,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
         res.json({ estimates, aiUsed, aiFailed });
     });
 
+    // for the AI's "Plan an exam" (ai.js), which makes goals and plans them the same way
+    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, PlanInputError };
     return router;
 };

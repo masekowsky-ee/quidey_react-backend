@@ -5,7 +5,7 @@
 // the last one: → { ok, used, max, day, resetsAt }. giveBack(...) returns it when the work failed.
 // The app reads what is left from GET /api/ai/quota.
 
-const { hasMax } = require("./access");
+const { hasMax, hasPro } = require("./access");
 
 const DAILY = {
     // a document / photos / a note read into a study plan, notes or entries
@@ -21,7 +21,11 @@ const ASSISTANT_TESTER = Number(process.env.QUOTA_ASSISTANT_TESTER) || 3;
 // the assistant's messages a day for this account: Max (and admins) the full allowance, testers a few
 const assistantMax = (account) => (hasMax(account) ? DAILY.assistant : ASSISTANT_TESTER);
 // the names the app sees
-const PUBLIC_NAME = { scan: "scan", ai_line: "aiLine", assistant: "assistant" };
+const PUBLIC_NAME = { scan: "scan", ai_line: "aiLine", assistant: "assistant", exam_plan: "examPlan" };
+
+// AI help that creates something (planning an exam, later the AI replan and the syllabus scan):
+// open to free accounts too, but few a month, so free use stays cheap; Pro gets a daily allowance.
+const EXAM_PLAN = { freeMonthly: 3, proDaily: 10 };
 
 // today in the account's time zone, and when tomorrow starts there (as a timestamp)
 const DAY_SQL = `
@@ -47,6 +51,57 @@ async function take(db, userId, kind, max = DAILY[kind]) {
     const row = rows[0];
     const ok = row.used != null;
     return { ok, used: ok ? row.used : row.before ?? max, max, day: row.day, resetsAt: row.resets_at };
+}
+
+// today and this month in the account's time zone: { day, month_start, resets_at (next month starts) }
+const MONTH_SQL = `
+    SELECT local.day, date_trunc('month', local.day::timestamp)::date AS month_start,
+           (date_trunc('month', local.day::timestamp) + interval '1 month') AT TIME ZONE local.tz AS resets_at
+    FROM (SELECT (now() AT TIME ZONE COALESCE(timezone, 'Europe/Berlin'))::date AS day,
+                 COALESCE(timezone, 'Europe/Berlin') AS tz
+          FROM users WHERE id = $1) AS local`;
+
+// Like take, but max per calendar month: the month's daily rows added up, today's row booked.
+// One statement: earlier days can't change under us, and ON CONFLICT re-checks today's row locked,
+// so two requests at once can't both get the last one.
+async function takeMonthly(db, userId, kind, max) {
+    const { rows } = await db.query(`
+        WITH month AS (${MONTH_SQL}),
+        earlier AS (
+            SELECT COALESCE(sum(daily_quota.used), 0)::int AS used FROM daily_quota, month
+            WHERE daily_quota.user_id = $1 AND daily_quota.kind = $2 AND daily_quota.day >= month.month_start AND daily_quota.day < month.day
+        ),
+        booked AS (
+            INSERT INTO daily_quota (user_id, day, kind, used)
+            SELECT $1, month.day, $2, 1 FROM month, earlier WHERE earlier.used < $3
+            ON CONFLICT (user_id, day, kind) DO UPDATE SET used = daily_quota.used + 1
+                WHERE daily_quota.used + (SELECT used FROM earlier) < $3
+            RETURNING used
+        )
+        SELECT month.day, month.resets_at, earlier.used AS earlier, (SELECT used FROM booked) AS used,
+               (SELECT used FROM daily_quota WHERE user_id = $1 AND day = month.day AND kind = $2) AS before
+        FROM month, earlier`, [userId, kind, max]);
+    const row = rows[0];
+    const ok = row.used != null;
+    return { ok, used: row.earlier + (ok ? row.used : row.before ?? 0), max, day: row.day, resetsAt: row.resets_at, period: "month" };
+}
+
+// one "Plan an exam" (or another AI job on its allowance): free 3 a month, Pro 10 a day
+const takeExamPlan = (db, account, userId) => (hasPro(account)
+    ? take(db, userId, "exam_plan", EXAM_PLAN.proDaily).then((booked) => ({ ...booked, period: "day" }))
+    : takeMonthly(db, userId, "exam_plan", EXAM_PLAN.freeMonthly));
+
+// what is left of it: { used, max, period: 'day' | 'month', resetsAt }
+async function examPlanStatus(db, account, userId) {
+    const { rows: [row] } = await db.query(`
+        WITH month AS (${MONTH_SQL}), today AS (${DAY_SQL})
+        SELECT month.resets_at AS month_resets_at, today.resets_at AS day_resets_at,
+            (SELECT COALESCE(sum(used), 0)::int FROM daily_quota WHERE user_id = $1 AND kind = 'exam_plan' AND day BETWEEN month.month_start AND month.day) AS month_used,
+            (SELECT COALESCE(sum(used), 0)::int FROM daily_quota WHERE user_id = $1 AND kind = 'exam_plan' AND day = month.day) AS day_used
+        FROM month, today`, [userId]);
+    return hasPro(account)
+        ? { used: row.day_used, max: EXAM_PLAN.proDaily, period: "day", resetsAt: row.day_resets_at }
+        : { used: row.month_used, max: EXAM_PLAN.freeMonthly, period: "month", resetsAt: row.month_resets_at };
 }
 
 async function giveBack(db, userId, kind, day) {
@@ -80,15 +135,16 @@ async function recordUsage(db, userId, day, { inputTokens, outputTokens }) {
 // the answer when nothing is left today
 function refuse(res, kind, booked) {
     return res.status(429).json({
-        error: "Nothing left of this today", code: "QUOTA_REACHED",
-        kind: PUBLIC_NAME[kind], max: booked.max, resetsAt: booked.resetsAt,
+        error: booked.period === "month" ? "Nothing left of this this month" : "Nothing left of this today", code: "QUOTA_REACHED",
+        kind: PUBLIC_NAME[kind], max: booked.max, resetsAt: booked.resetsAt, ...(booked.period ? { period: booked.period } : {}),
     });
 }
 
 // old days aren't needed (called now and then)
 async function forgetOldDays(db) {
-    await db.query("DELETE FROM daily_quota WHERE day < (now() - interval '8 days')::date");
+    // exam_plan counts per month, so its days stay a month
+    await db.query("DELETE FROM daily_quota WHERE day < (now() - CASE WHEN kind = 'exam_plan' THEN interval '32 days' ELSE interval '8 days' END)::date");
     await db.query("DELETE FROM assistant_usage WHERE day < (now() - interval '8 days')::date");
 }
 
-module.exports = { DAILY, assistantMax, take, giveBack, recordUsage, status, refuse, forgetOldDays };
+module.exports = { DAILY, EXAM_PLAN, assistantMax, take, takeMonthly, takeExamPlan, examPlanStatus, giveBack, recordUsage, status, refuse, forgetOldDays };

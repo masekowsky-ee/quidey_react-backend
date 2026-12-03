@@ -1,18 +1,20 @@
 // The AI features (later part of Quidey Pro, for now with daily allowances, utils/quota.js).
 // Mounted at /api/ai, behind authenticateToken + requirePro.
 //
-//   GET  /api/ai/quota       → { available, scan: { used, max }, aiLine: { used, max }, assistant: { used, max }, resetsAt }
+//   GET  /api/ai/quota       → { available, scan: { used, max }, aiLine: { used, max }, assistant: { used, max }, resetsAt,
+//                                examPlan: { available, used, max, period: 'day' | 'month', resetsAt } }
 //   POST /api/ai/parse-entry { text } → { entry, quota }: a quick-entry line the app's own rules
 //        didn't understand, read by Claude (utils/ai.js). Uses one "aiLine" of the day (given back
 //        when the AI fails). entry = { kind, name, due, time, durationMinutes, color, eventTypeId,
 //        reminders, prio }, checked here like any input.
 // Only the line, today's date and the names of my event types go to Anthropic; nothing is kept.
+//   POST /api/ai/plan-exam  (everybody with app access, its own allowance, see below)
 //   POST /api/ai/assistant  (Max only, see below)
 //   POST /api/ai/scan       (see below)
 
 const express = require("express");
 const quota = require("./utils/quota");
-const { ask, available, AiError, aiErrorResponse } = require("./utils/ai");
+const { ask, available, AiError, aiErrorResponse, modelFor } = require("./utils/ai");
 const { hasAiAccess, hasAssistant } = require("./utils/access");
 const assistant = require("./utils/assistant");
 
@@ -239,7 +241,43 @@ function cleanScan(raw, wants) {
     return { plan, notes, entries };
 }
 
-module.exports = function aiRouter({ pool }) {
+// ---------- planning an exam from its date and topics ----------
+const EXAM_TOPICS_MAX = 40;
+const EXAM_TOPIC_LENGTH = 200;
+// the goal gets a review part on top, and a goal has at most 40 parts (study.js)
+const EXAM_PARTS_MAX = EXAM_TOPICS_MAX - 1;
+
+const EXAM_PLAN_SCHEMA = {
+    type: "object",
+    properties: {
+        parts: { type: "array", items: { type: "object", properties: { name: { type: "string" }, minutes: { type: "integer" } }, required: ["name", "minutes"], additionalProperties: false } },
+    },
+    required: ["parts"],
+    additionalProperties: false,
+};
+
+const EXAM_PLAN_SYSTEM = `You plan a student's learning for one exam. You get the subject, the days until the exam and the topics the student listed.
+Return the topics as parts in a sensible learning order (basics first), each with realistic minutes for an average student to learn it well (15 to 1200).
+Keep the student's topics and their wording and language; split a topic only when it is clearly too big for one part, merge only exact duplicates. Add no topics of your own and no review part (the app adds one).`;
+
+// { subjectId, due, topics, name?, examPeriodId? } as sent: { topics, name } or { field } when invalid.
+// due and examPeriodId are checked with the goal (study.js prepareGoal).
+function readExamRequest(body) {
+    const raw = Array.isArray(body?.topics) ? body.topics : null;
+    if (!raw || raw.length === 0 || raw.length > EXAM_TOPICS_MAX) return { field: "topics" };
+    const topics = raw.map(topic => (typeof topic === "string" && topic.length <= EXAM_TOPIC_LENGTH ? cleanText(topic, EXAM_TOPIC_LENGTH) : ""));
+    if (topics.some(topic => !topic)) return { field: "topics" };
+    if (body.name !== undefined && body.name !== null && !cleanText(body.name, 200)) return { field: "name" };
+    return { topics, name: cleanText(body.name, 200) || null };
+}
+
+// the model's parts as goal parts: names cleaned, minutes kept in 15..1200, at most EXAM_PARTS_MAX
+const cleanExamParts = (raw) => (Array.isArray(raw?.parts) ? raw.parts : [])
+    .map(part => ({ name: cleanText(part?.name, EXAM_TOPIC_LENGTH), minutes: Number.isFinite(part?.minutes) ? Math.min(1200, Math.max(15, Math.round(part.minutes))) : 60 }))
+    .filter(part => part.name)
+    .slice(0, EXAM_PARTS_MAX);
+
+module.exports = function aiRouter({ pool, study }) {
     const router = express.Router();
     // days older than a week aren't needed any more
     const sweep = setInterval(() => quota.forgetOldDays(pool).catch(() => {}), 6 * 60 * 60 * 1000);
@@ -264,7 +302,75 @@ module.exports = function aiRouter({ pool }) {
     // available: false when the AI isn't set up here (no ANTHROPIC_API_KEY): the app hides its buttons
     // (and not for accounts without AI access: Pro and admins only, see utils/access.js)
     router.get("/quota", async (req, res) => {
-        res.json({ available: available() && hasAiAccess(req.account), ...await quota.status(pool, req.user.userId, { assistant: quota.assistantMax(req.account) }) });
+        res.json({
+            available: available() && hasAiAccess(req.account),
+            ...await quota.status(pool, req.user.userId, { assistant: quota.assistantMax(req.account) }),
+            // open to everybody with app access, so only whether the AI is set up here
+            examPlan: { available: available(), ...await quota.examPlanStatus(pool, req.account, req.user.userId) },
+        });
+    });
+
+    //   POST /api/ai/plan-exam { subjectId, due (YYYY-MM-DD), topics: [string] (1..40, ≤ 200 characters), name?, examPeriodId? }
+    //        → 201 { goal, examPlan }: the AI orders the topics and estimates their minutes, the goal (an
+    //        exam, with its review part) is made like POST /api/tester/study/goals and planned like its
+    //        POST /replan. Everybody with app access: free 3 a month on the cheaper model, Pro 10 a day
+    //        (utils/quota.js takeExamPlan, 429 QUOTA_REACHED when none is left); given back when the AI
+    //        fails. The goal is checked before the AI is asked, so a refused goal costs nothing.
+    router.post("/plan-exam", async (req, res) => {
+        const userId = req.user.userId;
+        const input = readExamRequest(req.body);
+        if (input.field) return res.status(400).json({ error: "Up to 40 topics of up to 200 characters", code: "INVALID_INPUT", field: input.field });
+        const body = req.body;
+        const subjectId = Number(body.subjectId);
+        const { rows: [me] } = await pool.query(
+            `SELECT language, to_char(now() AT TIME ZONE COALESCE(timezone, 'Europe/Berlin'), 'YYYY-MM-DD') AS today,
+                EXISTS (SELECT 1 FROM study_windows WHERE user_id = users.id) AS has_windows,
+                (SELECT name FROM subjects WHERE id = $2 AND user_id = users.id) AS subject
+            FROM users WHERE id = $1`, [userId, Number.isInteger(subjectId) && subjectId > 0 && subjectId <= 2147483647 ? subjectId : null]);
+        const goalBody = (parts) => ({
+            subjectId: body.subjectId, due: body.due, examPeriodId: body.examPeriodId, kind: "exam",
+            name: input.name || `${me.subject ?? ""} ${me.language === "en" ? "exam" : "Klausur"}`.trim(),
+            // the GoalSheet's default: timed sessions when study times are set, else whole days
+            planMode: me.has_windows ? "slots" : "days",
+            parts: parts.map(part => ({ name: part.name, estimateMinutes: part.minutes, estimateSource: "ai" })),
+        });
+        const check = await study.prepareGoal(userId, req.account, goalBody(input.topics.map(name => ({ name, minutes: 60 }))));
+        if (!check.goal) return res.status(check.status).json(check.body);
+
+        const booked = await quota.takeExamPlan(pool, req.account, userId);
+        if (!booked.ok) return quota.refuse(res, "exam_plan", booked);
+        let prepared;
+        try {
+            const days = Math.round((Date.parse(check.goal.due) - Date.parse(me.today)) / 86400000);
+            const raw = await ask("plan-exam", {
+                system: EXAM_PLAN_SYSTEM,
+                content: [`Subject: ${me.subject}`, `Days until the exam: ${days}`, "Topics:", ...input.topics.map(topic => `- ${topic}`)].join("\n"),
+                schema: EXAM_PLAN_SCHEMA,
+                model: modelFor(req.account),
+                maxTokens: 4000,
+                timeoutMs: 60000,
+            });
+            const parts = cleanExamParts(raw);
+            if (parts.length === 0) throw new AiError("AI_FAILED", "no parts");
+            prepared = await study.prepareGoal(userId, req.account, goalBody(parts));
+            // it passed a moment ago; it can only fail now when something changed meanwhile
+            if (!prepared.goal) {
+                await quota.giveBack(pool, userId, "exam_plan", booked.day).catch(() => {});
+                return res.status(prepared.status).json(prepared.body);
+            }
+        } catch (err) {
+            await quota.giveBack(pool, userId, "exam_plan", booked.day).catch(() => {});
+            if (err instanceof AiError) return aiErrorResponse(res, err);
+            throw err;
+        }
+        const goalId = await study.insertGoal(userId, prepared.goal);
+        try {
+            await study.applyPlan(userId);
+        } catch (err) {
+            // the goal is there either way; its sessions come with the next replan
+            if (!(err instanceof study.PlanInputError)) throw err;
+        }
+        res.status(201).json({ goal: await study.goalDetail(userId, goalId), examPlan: await quota.examPlanStatus(pool, req.account, userId) });
     });
 
     //   POST /api/ai/assistant { messages: [{ role: 'user' | 'assistant', content }], language: 'de' | 'en' }
@@ -369,3 +475,5 @@ module.exports.ENTRY_SCHEMA = ENTRY_SCHEMA;
 module.exports.validDate = validDate;
 module.exports.validTime = validTime;
 module.exports.cleanScan = cleanScan;
+module.exports.readExamRequest = readExamRequest;
+module.exports.cleanExamParts = cleanExamParts;

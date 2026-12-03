@@ -1,5 +1,5 @@
 // Asking Claude (Haiku) for a structured answer: the AI features of the app (quick-entry lines, scans).
-// ask(job, { system, content, schema, maxTokens, timeoutMs }) → the parsed object, which the caller
+// ask(job, { system, content, schema, maxTokens, timeoutMs, model }) → the parsed object, which the caller
 // checks again (the model's output is never trusted as it comes). Throws AiError with code
 // AI_UNAVAILABLE (no ANTHROPIC_API_KEY), AI_REFUSED, AI_TIMEOUT or AI_FAILED (the assistant's loop
 // also AI_TOO_LONG).
@@ -10,7 +10,11 @@
 // containing "AI_FAIL" fails, as the real call can. useTestClient(fake) (never in production) puts
 // a fake client in place of the API's, for tests that play the model's turns in a tool loop.
 
+const { hasPro } = require("./access");
+
 const MODEL = () => process.env.AI_MODEL || "claude-haiku-5-5";
+// the model for an account's AI job: Pro gets the stronger one (AI_MODEL_PRO), everybody else AI_MODEL
+const modelFor = (account) => (account && hasPro(account) ? process.env.AI_MODEL_PRO || "claude-sonnet-5-5" : MODEL());
 
 class AiError extends Error {
     constructor(code, message) {
@@ -45,7 +49,7 @@ const available = () => Boolean(fakeAnswers() || process.env.ANTHROPIC_API_KEY);
 
 const mentionsFailure = (content) => JSON.stringify(content).includes("AI_FAIL");
 
-async function ask(job, { system, content, schema, maxTokens = 2000, timeoutMs = 20000 }) {
+async function ask(job, { system, content, schema, maxTokens = 2000, timeoutMs = 20000, model = MODEL() }) {
     const fake = fakeAnswers();
     if (fake) {
         if (mentionsFailure(content) || !(job in fake)) throw new AiError("AI_FAILED");
@@ -57,7 +61,7 @@ async function ask(job, { system, content, schema, maxTokens = 2000, timeoutMs =
     let message;
     try {
         message = await api.messages.parse({
-            model: MODEL(),
+            model,
             max_tokens: maxTokens,
             system,
             messages: [{ role: "user", content }],
@@ -136,4 +140,4 @@ async function estimateHomeworkMinutes({ text, subject, daysUntilDue }) {
     }
 }
 
-module.exports = { ask, converse, available, AiError, aiErrorResponse, estimateHomeworkMinutes, MODEL, useTestClient };
+module.exports = { ask, converse, available, AiError, aiErrorResponse, estimateHomeworkMinutes, MODEL, modelFor, useTestClient };

@@ -311,14 +311,15 @@ app.use("/api", rateLimit({
 
 // Study goals: below the overall limit, behind /api/tester's authenticateToken + requirePro above
 app.use("/api/tester/study/exam-periods", require("./examPeriods")({ pool }));
-app.use("/api/tester/study", require("./study")({ pool, realtime, loadTask }));
+const studyRouter = require("./study")({ pool, realtime, loadTask });
+app.use("/api/tester/study", studyRouter);
 
 app.use("/api/notebook", express.json({ limit: "4mb" }));
 
 // The AI features with their daily allowances (ai.js): signed in, with app access, past the rate
 // limit; a scan's document is bigger than other requests, so only it gets a larger body limit here
 app.use("/api/ai/scan", express.json({ limit: "15mb" }));
-app.use("/api/ai", require("./ai")({ pool }));
+app.use("/api/ai", require("./ai")({ pool, study: studyRouter.goals }));
 // the timetable from WebUntis (untis.js)
 app.use("/api/untis", require("./untis")({ pool }));
 

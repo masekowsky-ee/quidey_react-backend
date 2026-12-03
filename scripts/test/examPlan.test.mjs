@@ -1,0 +1,52 @@
+// "Plan an exam" (ai.js POST /plan-exam): the request and the model's answer checked, and which
+// model an account gets (utils/ai.js modelFor). No database.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { readExamRequest, cleanExamParts } = require("../../ai.js");
+const { modelFor } = require("../../utils/ai.js");
+
+test("topics: 1 to 40, each a non-empty line of up to 200 characters", () => {
+    assert.deepEqual(readExamRequest({ topics: ["  Integrale ", "Ableitungen\n2"] }), { topics: ["Integrale", "Ableitungen 2"], name: null });
+    for (const topics of [undefined, [], Array(41).fill("x"), [""], ["  "], [5], ["x".repeat(201)]]) {
+        assert.equal(readExamRequest({ topics }).field, "topics", JSON.stringify(topics));
+    }
+    assert.equal(readExamRequest(undefined).field, "topics");
+    assert.equal(readExamRequest({ topics: ["x"], name: "  " }).field, "name");
+    assert.equal(readExamRequest({ topics: ["x"], name: "Analysis I" }).name, "Analysis I");
+});
+
+test("the model's parts: minutes kept in 15..1200, empty names dropped, at most 39", () => {
+    assert.deepEqual(cleanExamParts({ parts: [
+        { name: "Integrale", minutes: 5 }, { name: "Reihen", minutes: 5000 }, { name: " ", minutes: 60 },
+        { name: "Grenzwerte", minutes: "x" }, { name: "Ableitungen", minutes: 90.4 },
+    ] }), [
+        { name: "Integrale", minutes: 15 }, { name: "Reihen", minutes: 1200 }, { name: "Grenzwerte", minutes: 60 }, { name: "Ableitungen", minutes: 90 },
+    ]);
+    assert.equal(cleanExamParts({ parts: Array.from({ length: 50 }, (_, i) => ({ name: `T${i}`, minutes: 30 })) }).length, 39);
+    assert.deepEqual(cleanExamParts(null), []);
+    assert.deepEqual(cleanExamParts({ parts: "x" }), []);
+});
+
+test("modelFor: Pro gets AI_MODEL_PRO (Sonnet by default), everybody else AI_MODEL", () => {
+    const saved = { AI_MODEL: process.env.AI_MODEL, AI_MODEL_PRO: process.env.AI_MODEL_PRO };
+    try {
+        delete process.env.AI_MODEL;
+        delete process.env.AI_MODEL_PRO;
+        assert.equal(modelFor({ is_pro: true }), "claude-sonnet-5-5");
+        assert.equal(modelFor({ pro_until: new Date(Date.now() + 86400000).toISOString() }), "claude-sonnet-5-5");
+        assert.equal(modelFor({ is_max: true }), "claude-sonnet-5-5");
+        assert.equal(modelFor({ is_pro: false, is_tester: true }), "claude-haiku-5-5");
+        assert.equal(modelFor({ pro_until: new Date(Date.now() - 86400000).toISOString() }), "claude-haiku-5-5");
+        process.env.AI_MODEL = "free-model";
+        process.env.AI_MODEL_PRO = "pro-model";
+        assert.equal(modelFor({ is_pro: true }), "pro-model");
+        assert.equal(modelFor({}), "free-model");
+    } finally {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+    }
+});
