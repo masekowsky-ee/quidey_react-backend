@@ -4604,7 +4604,7 @@ describe("study plan", () => {
             assert.equal(t.plan_pinned, false);
             assert.deepEqual(t.study, {
                 goalId: g.id, goalName: "Hausarbeit", partName: t.name,
-                subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "green", goalShape: "circle", goalDue: g.due,
+                subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "green", goalShape: "circle", goalDue: g.due, goalActive: true,
             });
         }
         const plain = tasks.find(t => t.name === "Einkaufen");

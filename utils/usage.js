@@ -164,7 +164,7 @@ async function cleanupUsage(db, now = new Date()) {
             (scope = 'hour' AND period < $1::timestamptz - interval '26 hours') OR
             (scope = 'day'  AND period < $1::timestamptz - interval '2 days') OR
             (scope = 'week' AND period < $1::timestamptz - interval '8 days')`, [now.toISOString()]);
-    await db.query("DELETE FROM active_days WHERE day < $1::timestamptz::date - 35", [now.toISOString()]);
+    await db.query("DELETE FROM active_days WHERE day < $1::timestamptz::date - 8", [now.toISOString()]);
     return rowCount;
 }
 

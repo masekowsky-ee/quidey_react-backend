@@ -249,9 +249,9 @@ describe("active days and planners4of7", () => {
         assert.equal(summary.goal, 50);
     });
 
-    test("cleanup sweeps day rows older than 35 days", async () => {
+    test("cleanup sweeps day rows older than 8 days", async () => {
         const u = await user();
-        await sql("INSERT INTO active_days (user_id, day) VALUES ($1, '2026-10-01'), ($1, '2026-11-09')", [u]);
+        await sql("INSERT INTO active_days (user_id, day) VALUES ($1, '2026-10-01'), ($1, '2026-11-01'), ($1, '2026-11-09')", [u]);
         await cleanupUsage(pool, new Date("2026-11-10T12:00:00Z"));
         assert.deepEqual((await sql("SELECT day::text FROM active_days")).map((r) => r.day), ["2026-11-09"]);
     });

@@ -135,6 +135,6 @@ test("a planned study session carries its subject, goal and exam date", { skip: 
     assert.equal(mine.goal_part_id, part.id);
     assert.deepEqual(
         { ...mine.study, goalShape: undefined },
-        { goalId: goal.id, goalName: "Klausur", partName: "Thema 1", subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "blue", goalShape: undefined, goalDue: "2030-07-01" },
+        { goalId: goal.id, goalName: "Klausur", partName: "Thema 1", subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "blue", goalShape: undefined, goalDue: "2030-07-01", goalActive: true },
     );
 });
