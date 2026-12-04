@@ -6205,3 +6205,67 @@ describe("iCal: the course timetable (university mode)", () => {
         assert.equal((await call("PUT", "/api/ical", { url: LINK }, ian.token)).status, 403);
     });
 });
+
+describe("AI estimates follow the user's pace (finished AI parts: actual / what the AI said)", () => {
+    const S = "/api/tester/study";
+    let count = 0;
+    // three finished parts on an old goal: stored `estimate` at `pace`, really took `actual`
+    const seed = async (user, source, { estimate = 60, actual = 84, pace = 1 } = {}) => {
+        const subject = (await call("POST", `${S}/subjects`, { name: `Pace ${++count}` }, user.token)).data;
+        const goalId = (await sql(
+            `INSERT INTO goals (user_id, subject_id, kind, name, due, status, estimate_pace) VALUES ($1, $2, 'exam', 'Alt', $3, 'done', $4) RETURNING id`,
+            [user.id, subject.id, daysFromToday(-30), pace]))[0].id;
+        for (let i = 0; i < 3; i++) {
+            await sql(`INSERT INTO goal_parts (goal_id, name, position, estimate_minutes, estimate_source, done_at, actual_minutes)
+                VALUES ($1, $2, $3, $4, $5, now(), $6)`, [goalId, `Teil ${i}`, i, estimate, source, actual]);
+        }
+        return subject;
+    };
+    const planExam = (user, subjectId) => call("POST", "/api/ai/plan-exam",
+        { subjectId, due: daysFromToday(20), topics: ["Grenzwerte", "Integrale", "Reihen"] }, user.token);
+    const paceOf = async (goalId) => (await sql("SELECT estimate_pace FROM goals WHERE id = $1", [goalId]))[0].estimate_pace;
+
+    test("plan-exam scales the AI's minutes by the pace (clamped) and the new goal keeps the pace it was made at", async () => {
+        const pia = await member("pacepia");
+        const subject = await seed(pia, "ai");
+        const r = await planExam(pia, subject.id);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        // the fake AI says 5 (→ 15), 5000 (→ 1200) and 90
+        assert.deepEqual(r.data.goal.parts.filter(p => p.role === "part").map(p => p.estimateMinutes), [21, 1200, 126]);
+        assert.ok(Math.abs(await paceOf(r.data.goal.id) - 1.4) < 1e-6);
+    });
+
+    test("parts made at a pace count with it divided out: the pace doesn't chase its own output", async () => {
+        const pat = await member("pacepat");
+        // stored 84 = the AI's 60 × 1.4, took 84: still 1.4
+        const subject = await seed(pat, "ai", { estimate: 84, actual: 84, pace: 1.4 });
+        const r = await planExam(pat, subject.id);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.deepEqual(r.data.goal.parts.filter(p => p.role === "part").map(p => p.estimateMinutes), [21, 1200, 126]);
+    });
+
+    test("estimates edited by hand don't count toward the pace, and too few samples leave it at 1", async () => {
+        const mo = await member("pacemo");
+        const subject = await seed(mo, "manual");
+        const r = await planExam(mo, subject.id);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.deepEqual(r.data.goal.parts.filter(p => p.role === "part").map(p => p.estimateMinutes), [15, 1200, 90]);
+        assert.equal(await paceOf(r.data.goal.id), 1);
+    });
+
+    test("a scanned plan comes at the pace too", async () => {
+        const sia = await member("pacesia");
+        await seed(sia, "ai");
+        const r = await call("POST", "/api/ai/scan", { wants: ["plan"], source: { kind: "text", text: "Biologie" } }, sia.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.deepEqual(r.data.result.plan.parts, [{ name: "Zellatmung", minutes: 126 }, { name: "Fotosynthese", minutes: 21 }]);
+    });
+
+    test("goals made before the pace existed count as pace 1", async () => {
+        const old = await member("paceold");
+        const subject = (await call("POST", `${S}/subjects`, { name: "Alt" }, old.token)).data;
+        const id = (await sql("INSERT INTO goals (user_id, subject_id, kind, name, due) VALUES ($1, $2, 'exam', 'Alt', $3) RETURNING id",
+            [old.id, subject.id, daysFromToday(5)]))[0].id;
+        assert.equal(await paceOf(id), 1);
+    });
+});

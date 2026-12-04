@@ -179,3 +179,61 @@ test("061 gives every subject its collection once, with the subject's name, emoj
         await admin.end();
     }
 });
+
+test("067 merges a plain collection of a subject's name into the subject's and gives every subject one", { skip: NO_DB }, async () => {
+    const conn = (database) => ({
+        user: process.env.DB_USER, password: process.env.DB_PASSWORD,
+        host: process.env.DB_HOST, port: Number(process.env.DB_PORT) || 5432, database,
+    });
+    const name = `quidey_mig067_${process.pid}`;
+    const admin = new pg.Client(conn("postgres"));
+    await admin.connect();
+    await admin.query(`CREATE DATABASE ${name}`);
+    const db = new pg.Client(conn(name));
+    try {
+        await db.connect();
+        await db.query(readFileSync(join(ROOT, "schema.sql"), "utf8"));
+        await db.query("SET search_path = public");
+        const u = (await db.query(
+            "INSERT INTO users (username, password_hash, email) VALUES ('mig067', 'x', 'mig067@example.com') RETURNING id")).rows[0].id;
+        const subject = async (n, emoji = null, color = null) =>
+            (await db.query("INSERT INTO subjects (user_id, name, emoji, color) VALUES ($1, $2, $3, $4) RETURNING id", [u, n, emoji, color])).rows[0].id;
+        const collection = async (n, subjectId = null, description = '', emoji = null) =>
+            (await db.query("INSERT INTO collections (user_id, name, subject_id, description, emoji) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                [u, n, subjectId, description, emoji])).rows[0].id;
+        const task = async (n) => (await db.query("INSERT INTO tasks (user_id, name) VALUES ($1, $2) RETURNING id", [u, n])).rows[0].id;
+        const put = (c, t) => db.query("INSERT INTO collection_items (collection_id, task_id) VALUES ($1, $2)", [c, t]);
+
+        // Mathe: the subject's collection and a plain one from the old groups, a task in both, one only in the plain one
+        const math = await subject("Mathe", null, "blue");
+        const mathOwn = await collection("Mathe", math);
+        const mathPlain = await collection("mathe", null, "Analysis", "📐");
+        const both = await task("Blatt 3");
+        const onlyPlain = await task("Blatt 4");
+        await put(mathOwn, both); await put(mathPlain, both); await put(mathPlain, onlyPlain);
+        // Kunst: its collection was deleted, a plain one of its name is there
+        const art = await subject("Kunst", "🎨", "pink");
+        const artPlain = await collection("Kunst");
+        // Bio: no collection at all; Reise: a plain collection with no subject stays as it is
+        const bio = await subject("Bio");
+        const trip = await collection("Reise");
+
+        const migration = readFileSync(join(DIR, "067_merge_subject_collections.sql"), "utf8");
+        await db.query(migration);
+        await db.query(migration); // a second run changes nothing
+
+        const rows = (await db.query("SELECT id, name, emoji, color, description, subject_id FROM collections WHERE user_id = $1 ORDER BY id", [u])).rows;
+        assert.deepEqual(rows, [
+            { id: mathOwn, name: "Mathe", emoji: "📐", color: null, description: "Analysis", subject_id: math },
+            { id: artPlain, name: "Kunst", emoji: "🎨", color: "pink", description: "", subject_id: art },
+            { id: trip, name: "Reise", emoji: null, color: null, description: "", subject_id: null },
+            { id: rows[3].id, name: "Bio", emoji: null, color: null, description: "", subject_id: bio },
+        ]);
+        const items = (await db.query("SELECT task_id FROM collection_items WHERE collection_id = $1 ORDER BY task_id", [mathOwn])).rows.map(r => r.task_id);
+        assert.deepEqual(items, [both, onlyPlain]);
+    } finally {
+        await db.end().catch(() => {});
+        await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+        await admin.end();
+    }
+});

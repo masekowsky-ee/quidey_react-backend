@@ -2880,3 +2880,8 @@ ALTER TABLE public.users ADD CONSTRAINT users_grade_written_weight_check CHECK (
 ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS written_weight smallint;
 ALTER TABLE public.subjects DROP CONSTRAINT IF EXISTS subjects_written_weight_check;
 ALTER TABLE public.subjects ADD CONSTRAINT subjects_written_weight_check CHECK (written_weight IS NULL OR written_weight BETWEEN 0 AND 100);
+
+-- 067: same-named plain collections merged into their subject's (data only, see migrations/067_merge_subject_collections.sql)
+
+-- 068: the pace a goal's AI estimates were made at (see migrations/068_estimate_pace.sql)
+ALTER TABLE public.goals ADD COLUMN IF NOT EXISTS estimate_pace real NOT NULL DEFAULT 1;

@@ -1,4 +1,5 @@
-// Study goals: minute estimates per part (history -> pages -> AI -> defaults) and the Claude call.
+// Study goals: minute estimates per part (pages -> AI -> history -> defaults), the user's pace and the
+// Claude call.
 // Pure except makeAiClient (reads env). askAi takes the client by injection.
 
 const MIN = 15;
@@ -9,12 +10,36 @@ const MAX_PARTS = 40;
 
 const clamp = (n) => Math.min(MAX, Math.max(MIN, Math.round(n)));
 
-function median(values) {
+// round: whole minutes (an even count's middle two are averaged and rounded); false keeps ratios exact
+function median(values, round = true) {
     const v = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
     if (!v.length) return null;
     const mid = v.length >> 1;
-    return v.length % 2 ? v[mid] : Math.round((v[mid - 1] + v[mid]) / 2);
+    if (v.length % 2) return v[mid];
+    const mean = (v[mid - 1] + v[mid]) / 2;
+    return round ? Math.round(mean) : mean;
 }
+
+const PACE_MIN = 0.5;
+const PACE_MAX = 2.5;
+
+// How much longer (> 1) or shorter this user really takes than the AI says: the median of actual
+// minutes / the raw AI estimate over finished AI-estimated parts. A part stored `estimate` minutes at
+// `pace`, so the AI said estimate / pace. 1 below MIN_SAMPLES; 0.5..2.5, 2 decimals.
+function paceFactor(samples) {
+    const ratios = (samples || [])
+        .filter((s) => s && s.estimate > 0 && s.pace > 0 && s.actual > 0)
+        .map((s) => s.actual / (s.estimate / s.pace));
+    if (ratios.length < MIN_SAMPLES) return 1;
+    const m = median(ratios, false);
+    return Math.round(Math.min(PACE_MAX, Math.max(PACE_MIN, m)) * 100) / 100;
+}
+
+const withPace = (minutes, pace) => clamp(minutes * pace);
+
+// the AI's estimates at the user's pace; the others stay as they are
+const pacedEstimates = (estimates, pace) =>
+    estimates.map((e) => (e.source === 'ai' ? { ...e, minutes: withPace(e.minutes, pace) } : e));
 
 const RANGE = /(?:\bpp?\.|\bS\.|\bSeiten\b|\bpages?\b)\s*(\d+)\s*(?:[-–—]|\bbis\b|\bto\b)\s*(\d+)/i;
 
@@ -37,12 +62,13 @@ function estimateParts({ parts, kind, history, ai }) {
     const pageMedian = perPage.length >= MIN_SAMPLES ? median(perPage) : null;
     const dflt = DEFAULTS[kind] ?? DEFAULTS.other;
 
+    // pages are exact for this part; the AI sees its size; history only knows parts of this kind
     return parts.map((part, i) => {
-        if (histMedian != null) return { minutes: clamp(histMedian), source: 'history' };
         const pages = pageMedian != null ? pageCount(part.name) : null;
         if (pages != null) return { minutes: clamp(pages * pageMedian), source: 'pages' };
         const a = ai ? ai[i] : null;
         if (typeof a === 'number' && Number.isFinite(a)) return { minutes: clamp(a), source: 'ai' };
+        if (histMedian != null) return { minutes: clamp(histMedian), source: 'history' };
         return { minutes: clamp(dflt), source: 'default' };
     });
 }
@@ -85,8 +111,20 @@ function parseEstimates(response, count) {
     return out;
 }
 
-// One entry per part; any error or timeout -> all null. Sends only part names, subject name, kind, days.
-async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, timeoutMs = 8000 }) {
+const MAX_EXAMPLES = 15;
+const REAL_TIME = 'Students usually underestimate: include getting started, short breaks and checking the work, and estimate for this student, not an ideal one.';
+
+// "Parts this student finished before" lines for a prompt: names and the minutes they really took
+// (examples: [{ name, minutes }], at most MAX_EXAMPLES); nothing without examples.
+function exampleLines(examples) {
+    const list = (examples || []).slice(0, MAX_EXAMPLES);
+    if (!list.length) return [];
+    return ['Parts this student finished before (name: minutes it really took):', ...list.map((e) => `${e.name}: ${e.minutes}`)];
+}
+
+// One entry per part; any error or timeout -> all null. Sends only part names, subject name, kind, days
+// and the names + real minutes of the student's own finished parts.
+async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, examples, timeoutMs = 8000 }) {
     const empty = parts.map(() => null);
     if (!client || !parts.length || parts.length > MAX_PARTS) return empty;
     const ctrl = new AbortController();
@@ -97,6 +135,8 @@ async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, ti
             `Subject: ${subjectName}`,
             `Kind: ${kind}`,
             `Days until due: ${daysUntilDue}`,
+            REAL_TIME,
+            ...exampleLines(examples),
             'Parts (index: name):',
             ...parts.map((p, i) => `${i}: ${p}`),
             'Call give_estimates with exactly one entry per index.',
@@ -138,4 +178,7 @@ function wantsAi({ ai, aiAuto }) {
     return ai === true || !!aiAuto;
 }
 
-module.exports = { pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS };
+module.exports = {
+    pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS,
+    paceFactor, withPace, pacedEstimates, exampleLines, REAL_TIME, MAX_EXAMPLES,
+};

@@ -11,6 +11,7 @@
 // a fake client in place of the API's, for tests that play the model's turns in a tool loop.
 
 const { hasPro } = require("./access");
+const { REAL_TIME } = require("./studyEstimate");
 
 const MODEL = () => process.env.AI_MODEL || "claude-haiku-5-5";
 // the model for an account's AI job: Pro gets the stronger one (AI_MODEL_PRO), everybody else AI_MODEL
@@ -128,7 +129,7 @@ async function estimateHomeworkMinutes({ text, subject, daysUntilDue }) {
     if (!available()) return null;
     try {
         const raw = await ask("homework-minutes", {
-            system: "You estimate how many minutes a school student needs for one piece of homework. Answer with a whole number of minutes between 5 and 240, for an average student, only the work itself.",
+            system: `You estimate how many minutes a school student needs for one piece of homework. Answer with a whole number of minutes between 5 and 240. ${REAL_TIME}`,
             content: [`Subject: ${String(subject || "").slice(0, 60)}`, `Due in ${Number.isInteger(daysUntilDue) ? daysUntilDue : "?"} days`, `Homework: ${String(text || "").slice(0, 1500)}`].join("\n"),
             schema: { type: "object", properties: { minutes: { type: "integer" } }, required: ["minutes"], additionalProperties: false },
             maxTokens: 200,

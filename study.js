@@ -6,7 +6,7 @@ const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const { sessionCredit, isPending, isReplaceable, goalStatus } = require('./utils/studyStatus');
 const {
-    reviewMinutes, makeAiClient, estimateParts, askAi, aiModel, pageCount, wantsAi,
+    reviewMinutes, makeAiClient, estimateParts, askAi, aiModel, pageCount, wantsAi, paceFactor, pacedEstimates, MAX_EXAMPLES,
 } = require('./utils/studyEstimate');
 const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
@@ -535,17 +535,45 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return { goal: { subjectId, kind: body.kind, name, due, dueTime, planMode: body.planMode, shape, window, periodId, parts } };
     }
 
+    // The user's pace (utils/studyEstimate.js paceFactor) from their finished AI-estimated parts.
+    // shortcut: the last 30 parts only, so pace follows how the user works now; widen if it jumps around.
+    async function paceFor(userId) {
+        const { rows } = await pool.query(
+            `SELECT goal_parts.estimate_minutes AS estimate, goals.estimate_pace AS pace, goal_parts.actual_minutes AS actual
+            FROM goal_parts JOIN goals ON goals.id = goal_parts.goal_id
+            WHERE goals.user_id = $1 AND goal_parts.role = 'part' AND goal_parts.estimate_source = 'ai'
+                AND goal_parts.done_at IS NOT NULL AND goal_parts.actual_minutes > 0
+            ORDER BY goal_parts.done_at DESC LIMIT 30`,
+            [userId]
+        );
+        return paceFactor(rows);
+    }
+
+    // The user's last finished parts as examples for the AI: names and the minutes they really took,
+    // the subject's own first. Nothing else about the user goes along.
+    async function pastParts(userId, subjectId) {
+        const { rows } = await pool.query(
+            `SELECT goal_parts.name, goal_parts.actual_minutes AS minutes
+            FROM goal_parts JOIN goals ON goals.id = goal_parts.goal_id
+            WHERE goals.user_id = $1 AND goal_parts.role = 'part' AND goal_parts.done_at IS NOT NULL AND goal_parts.actual_minutes > 0
+            ORDER BY (goals.subject_id IS NOT DISTINCT FROM $2) DESC, goal_parts.done_at DESC LIMIT $3`,
+            [userId, subjectId, MAX_EXAMPLES]
+        );
+        return rows;
+    }
+
     // Writes a goal from prepareGoal with its parts (and, for "only a date", its calendar event): its id.
     async function insertGoal(userId, goal) {
         const { subjectId, name, due, dueTime, window, parts } = goal;
+        const pace = await paceFor(userId);
         const client = await pool.connect();
         let goalId;
         try {
             await client.query('BEGIN');
             goalId = (await client.query(
-                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to, exam_period_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-                [userId, subjectId, goal.kind, name, due, dueTime, goal.planMode, goal.shape, window.from, window.to, goal.periodId]
+                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to, exam_period_id, estimate_pace)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+                [userId, subjectId, goal.kind, name, due, dueTime, goal.planMode, goal.shape, window.from, window.to, goal.periodId, pace]
             )).rows[0].id;
             if (goal.planMode === 'none') {
                 // the date goes into the calendar as an event of its own, kept in step by PATCH
@@ -1388,7 +1416,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
 
         const clock = await getClock(pool, userId);
         const client = hasAiAccess(req.account) && wantsAi({ ai: body.ai ?? undefined, aiAuto: clock.aiAuto }) ? makeAiClient() : null;
-        const open = estimates.flatMap((e, i) => (e.source === 'default' ? [i] : [])); // only what nothing else could estimate
+        const open = estimates.flatMap((e, i) => (e.source === 'pages' ? [] : [i])); // pages are exact; the AI sees each part's size
         let aiUsed = false;
         let aiFailed = false;
         if (client && open.length) {
@@ -1398,18 +1426,20 @@ module.exports = ({ pool, realtime, loadTask }) => {
                 const days = Math.max(0, Math.round((Date.parse(`${due}T00:00:00Z`) - Date.parse(`${clock.today}T00:00:00Z`)) / 86400000));
                 const answers = await askAi({
                     client, model: aiModel(), subjectName, kind: body.kind, daysUntilDue: days, parts: open.map((i) => parts[i]),
+                    examples: await pastParts(userId, subjectId),
                 });
                 const ai = parts.map(() => null);
                 open.forEach((i, k) => { ai[i] = answers[k]; });
                 aiFailed = answers.every((a) => a == null);
                 estimates = estimateParts({ parts: named, kind: body.kind, history, ai });
                 aiUsed = estimates.some((e) => e.source === 'ai');
+                if (aiUsed) estimates = pacedEstimates(estimates, await paceFor(userId));
             }
         }
         res.json({ estimates, aiUsed, aiFailed });
     });
 
     // for the AI's "Plan an exam" and "Shorten" (ai.js), which make, plan and read goals the same way
-    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError };
+    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError, paceFor, pastParts };
     return router;
 };
