@@ -11,6 +11,7 @@ const {
 const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
 const { STUDY_MODES } = require('./utils/studyMode');
+const { insertSubject } = require('./utils/subjects');
 const { SCALES, toPoints, fromPoints, average } = require('./utils/grades');
 const { refuseOverLimit, limitReached } = require('./utils/limits');
 const {
@@ -324,10 +325,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
             color = COLORS.find((c) => !used.has(c)) ?? COLORS[0];
         }
         try {
-            const row = (await pool.query(
-                'INSERT INTO subjects (user_id, name, emoji, color) VALUES ($1, $2, $3, $4) RETURNING *',
-                [req.user.userId, values.name, values.emoji ?? null, color]
-            )).rows[0];
+            const row = await insertSubject(pool, { userId: req.user.userId, name: values.name, emoji: values.emoji ?? null, color });
             res.status(201).json(subjectView(row));
         } catch (err) {
             if (err.code === '23505') return fail(res, 400, 'subject_exists', 'A subject with this name exists');
@@ -351,6 +349,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
                     `UPDATE subjects SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(', ')} WHERE id = $1 AND user_id = $2 RETURNING *`,
                     [id, userId, ...keys.map((k) => values[k])]
                 )).rows[0];
+                // its collection keeps the subject's name, emoji and colour
+                const shared = keys.filter((k) => ['name', 'emoji', 'color'].includes(k));
+                if (shared.length) {
+                    await client.query(
+                        `UPDATE collections SET ${shared.map((k, i) => `${k} = $${i + 3}`).join(', ')}, updated_at = now() WHERE subject_id = $1 AND user_id = $2`,
+                        [id, userId, ...shared.map((k) => values[k])]
+                    );
+                }
                 if (recolour) {
                     // its planned sessions take the new colour (ruling 29); goals before tasks, like POST /replan
                     await client.query('SELECT id FROM goals WHERE subject_id = $1 AND user_id = $2 ORDER BY id FOR UPDATE', [id, userId]);

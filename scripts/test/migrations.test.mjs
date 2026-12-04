@@ -136,3 +136,46 @@ test("047 keeps the tips seen per account; who saw the old tour has the basics s
         await admin.end();
     }
 });
+
+test("061 gives every subject its collection once, with the subject's name, emoji and colour", { skip: NO_DB }, async () => {
+    const conn = (database) => ({
+        user: process.env.DB_USER, password: process.env.DB_PASSWORD,
+        host: process.env.DB_HOST, port: Number(process.env.DB_PORT) || 5432, database,
+    });
+    const name = `quidey_mig061_${process.pid}`;
+    const admin = new pg.Client(conn("postgres"));
+    await admin.connect();
+    await admin.query(`CREATE DATABASE ${name}`);
+    const db = new pg.Client(conn(name));
+    try {
+        await db.connect();
+        await db.query(readFileSync(join(ROOT, "schema.sql"), "utf8"));
+        await db.query("SET search_path = public");
+        // back to the schema before 061
+        await db.query("DROP INDEX collections_subject");
+        await db.query("ALTER TABLE collections DROP COLUMN subject_id");
+        const u = (await db.query(
+            "INSERT INTO users (username, password_hash, email) VALUES ('mig061', 'x', 'mig061@example.com') RETURNING id")).rows[0].id;
+        const math = (await db.query("INSERT INTO subjects (user_id, name, emoji, color) VALUES ($1, 'Mathe', '📐', 'blue') RETURNING id", [u])).rows[0].id;
+        const art = (await db.query("INSERT INTO subjects (user_id, name, archived) VALUES ($1, 'Kunst', true) RETURNING id", [u])).rows[0].id;
+        await db.query("INSERT INTO collections (user_id, name) VALUES ($1, 'Mathe')", [u]);
+
+        const migration = readFileSync(join(DIR, "061_subject_collections.sql"), "utf8");
+        await db.query(migration);
+        await db.query(migration); // a second run adds nothing
+
+        const rows = (await db.query("SELECT name, emoji, color, subject_id FROM collections WHERE user_id = $1 ORDER BY id", [u])).rows;
+        assert.deepEqual(rows, [
+            { name: "Mathe", emoji: null, color: null, subject_id: null },
+            { name: "Mathe", emoji: "📐", color: "blue", subject_id: math },
+            { name: "Kunst", emoji: null, color: null, subject_id: art },
+        ]);
+        await assert.rejects(db.query("INSERT INTO collections (user_id, name, subject_id) VALUES ($1, 'x', $2)", [u, math]), /collections_subject/);
+        await db.query("DELETE FROM subjects WHERE id = $1", [art]);
+        assert.equal((await db.query("SELECT subject_id FROM collections WHERE name = 'Kunst'")).rows[0].subject_id, null, "the collection stays");
+    } finally {
+        await db.end().catch(() => {});
+        await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+        await admin.end();
+    }
+});

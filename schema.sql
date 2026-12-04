@@ -2809,3 +2809,7 @@ ALTER TABLE public.goals ADD COLUMN IF NOT EXISTS exam_period_id integer REFEREN
 -- 060: exam_plan quota kind (see migrations/060_exam_plan_quota.sql)
 ALTER TABLE public.daily_quota DROP CONSTRAINT IF EXISTS daily_quota_kind_check;
 ALTER TABLE public.daily_quota ADD CONSTRAINT daily_quota_kind_check CHECK ((kind = ANY (ARRAY['scan'::text, 'ai_line'::text, 'assistant'::text, 'exam_plan'::text])));
+
+-- 061: one collection per subject (see migrations/061_subject_collections.sql)
+ALTER TABLE public.collections ADD COLUMN IF NOT EXISTS subject_id integer REFERENCES public.subjects(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS collections_subject ON public.collections (subject_id) WHERE subject_id IS NOT NULL;
