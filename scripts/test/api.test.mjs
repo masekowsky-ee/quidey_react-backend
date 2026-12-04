@@ -5413,6 +5413,60 @@ describe("Lernen as school life: grades and averages", () => {
         assert.equal((await call("POST", P, { name: "one more", startsOn: start, endsOn: start }, tok)).status, 403);
     });
 
+    test("semesters: own list, validation, subjects take one with credits, archiving takes the subjects along, credits-weighted average", async () => {
+        const t = await setup("semsina");
+        const M = `${S}/semesters`;
+        const tok = t.user.token;
+        const made = await call("POST", M, { name: "WS 26/27", startsOn: "2026-10-01", endsOn: "2027-03-31" }, tok);
+        assert.equal(made.status, 201);
+        assert.deepEqual(made.data, { id: made.data.id, name: "WS 26/27", startsOn: "2026-10-01", endsOn: "2027-03-31", archived: false });
+        for (const bad of [{ name: "" }, { name: "x", startsOn: "2027-13-01" }, { name: "x", startsOn: "2027-02-01", endsOn: "2027-01-01" }, { name: "x", archived: 1 }]) {
+            assert.equal((await call("POST", M, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        const other = await member("semsam");
+        assert.deepEqual((await call("GET", M, null, other.token)).data.semesters, []);
+        assert.equal((await call("PATCH", `${M}/${made.data.id}`, { name: "x" }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${M}/${made.data.id}`, null, other.token)).status, 404);
+        // somebody else's semester can't take a subject
+        assert.equal((await call("POST", `${S}/subjects`, { name: "Fremd", semesterId: made.data.id }, other.token)).status, 404);
+
+        const ana = await call("POST", `${S}/subjects`, { name: "Analysis", semesterId: made.data.id, credits: 10 }, tok);
+        assert.equal(ana.status, 201, JSON.stringify(ana.data));
+        assert.equal(ana.data.semesterId, made.data.id);
+        assert.equal(ana.data.credits, 10);
+        for (const bad of [{ credits: 61 }, { credits: -1 }, { credits: "5" }, { semesterId: "x" }]) {
+            assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { semesterId: 999999 }, tok)).status, 404);
+        const moved = await call("PATCH", `${S}/subjects/${t.subject.id}`, { semesterId: made.data.id, credits: 5 }, tok);
+        assert.equal(moved.data.semesterId, made.data.id);
+        assert.equal(moved.data.credits, 5);
+
+        // Mathe 6 points (5 credits), Analysis 12 points (10 credits): (30 + 120) / 15 = 10
+        const grade = async (subjectId, name, points) => {
+            const goal = (await call("POST", `${S}/goals`, {
+                subjectId, kind: "exam", name, due: daysFromToday(5), planMode: "days", parts: [{ name: "x", estimateMinutes: 60 }],
+            }, tok)).data;
+            await call("PATCH", `${S}/goals/${goal.id}`, { status: "done" }, tok);
+            await call("PATCH", `${S}/goals/${goal.id}`, { grade: points }, tok);
+        };
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: null, credits: 0 });
+        await grade(t.subject.id, "K1", 6);
+        await grade(ana.data.id, "K2", 12);
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: 10, credits: 15 });
+        await call("PUT", `${S}/settings`, { gradeScale: "marks" }, tok);
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: 2.3, credits: 15 });
+
+        const archived = await call("PATCH", `${M}/${made.data.id}`, { archived: true }, tok);
+        assert.equal(archived.data.archived, true);
+        assert.ok((await t.subjects()).every((s) => s.archived));
+        await call("PATCH", `${M}/${made.data.id}`, { archived: false }, tok);
+        assert.ok((await t.subjects()).every((s) => !s.archived));
+
+        assert.equal((await call("DELETE", `${M}/${made.data.id}`, null, tok)).status, 204);
+        assert.ok((await t.subjects()).every((s) => s.semesterId === null && s.credits !== null));
+    });
+
     test("the scale is the account's: marks in, the same points stored, shown back as marks", async () => {
         const t = await setup("gradegerd");
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.gradeScale, "points");

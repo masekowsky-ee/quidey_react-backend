@@ -2814,3 +2814,19 @@ ALTER TABLE public.daily_quota ADD CONSTRAINT daily_quota_kind_check CHECK ((kin
 -- 061: one collection per subject (see migrations/061_subject_collections.sql)
 ALTER TABLE public.collections ADD COLUMN IF NOT EXISTS subject_id integer REFERENCES public.subjects(id) ON DELETE SET NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS collections_subject ON public.collections (subject_id) WHERE subject_id IS NOT NULL;
+
+-- 063: semesters and credits (see migrations/063_semesters.sql)
+CREATE TABLE IF NOT EXISTS public.semesters (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    starts_on date,
+    ends_on date,
+    archived boolean NOT NULL DEFAULT false,
+    created_at timestamp with time zone DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS semesters_user ON public.semesters (user_id);
+ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS semester_id integer REFERENCES public.semesters(id) ON DELETE SET NULL;
+ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS credits numeric(5,1);
+ALTER TABLE public.subjects DROP CONSTRAINT IF EXISTS subjects_credits_check;
+ALTER TABLE public.subjects ADD CONSTRAINT subjects_credits_check CHECK (credits IS NULL OR (credits >= 0 AND credits <= 60));

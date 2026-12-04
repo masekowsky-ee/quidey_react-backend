@@ -311,6 +311,7 @@ app.use("/api", rateLimit({
 
 // Study goals: below the overall limit, behind /api/tester's authenticateToken + requirePro above
 app.use("/api/tester/study/exam-periods", require("./examPeriods")({ pool }));
+app.use("/api/tester/study/semesters", require("./semesters")({ pool }));
 const studyRouter = require("./study")({ pool, realtime, loadTask });
 app.use("/api/tester/study", studyRouter);
 

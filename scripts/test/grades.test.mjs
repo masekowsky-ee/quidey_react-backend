@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { toPoints, fromPoints, average } = require('../../utils/grades');
+const { toPoints, fromPoints, average, weightedAverage } = require('../../utils/grades');
 
 test('marks become points by 17 - 3 * mark, out of range is null', () => {
     assert.equal(toPoints(1, 'marks'), 14);
@@ -30,4 +30,15 @@ test('the average is a plain mean, null without grades', () => {
     assert.equal(average([]), null);
     assert.equal(average([10, 12]), 11);
     assert.equal(average([10, 11]), 10.5);
+});
+
+test('the weighted average counts each graded subject by its credits', () => {
+    assert.deepEqual(weightedAverage([]), { points: null, credits: 0 });
+    assert.deepEqual(weightedAverage([{ credits: 10, points: 12 }, { credits: 5, points: 6 }]), { points: 10, credits: 15 });
+    // no credits, zero credits or no grade: left out
+    assert.deepEqual(
+        weightedAverage([{ credits: 6, points: 9 }, { credits: null, points: 15 }, { credits: 0, points: 0 }, { credits: 6, points: null }]),
+        { points: 9, credits: 6 }
+    );
+    assert.deepEqual(weightedAverage([{ credits: 5, points: null }]), { points: null, credits: 0 });
 });

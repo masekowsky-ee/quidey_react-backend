@@ -27,4 +27,12 @@ function average(points) {
     return grades.length === 0 ? null : grades.reduce((sum, p) => sum + p, 0) / grades.length;
 }
 
-module.exports = { SCALES, toPoints, fromPoints, average };
+// The credits-weighted mean over subjects ([{ credits, points }]: points the subject's mean grade).
+// Subjects without credits or without a grade don't count. → { points, credits } (points null when none count)
+function weightedAverage(subjects) {
+    const counted = subjects.filter((s) => s.credits > 0 && typeof s.points === 'number' && Number.isFinite(s.points));
+    const credits = counted.reduce((sum, s) => sum + s.credits, 0);
+    return { points: credits ? counted.reduce((sum, s) => sum + s.credits * s.points, 0) / credits : null, credits };
+}
+
+module.exports = { SCALES, toPoints, fromPoints, average, weightedAverage };

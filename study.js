@@ -196,6 +196,8 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return (await db.query('SELECT * FROM subjects WHERE id = $1 AND user_id = $2', [id, userId])).rows[0] || null;
     }
 
+    const ownedSemester = async (db, userId, id) => (await db.query('SELECT 1 FROM semesters WHERE id = $1 AND user_id = $2', [id, userId])).rowCount > 0;
+
     // the user's exam period: its start day, or null when it is not theirs
     async function periodStart(db, userId, id) {
         if (id == null) return null;
@@ -221,6 +223,8 @@ module.exports = ({ pool, realtime, loadTask }) => {
         // made by the Untis sync: can be folded away (archived), not deleted
         fromUntis: Boolean(row.untis_name),
         untisName: row.untis_name ?? null,
+        semesterId: row.semester_id ?? null,
+        credits: row.credits == null ? null : Number(row.credits),
     });
 
     // Runs fn(client) in one transaction. fn may throw a Rollback to undo everything and return its value.
@@ -312,12 +316,23 @@ module.exports = ({ pool, realtime, loadTask }) => {
             if (typeof body.archived !== 'boolean') return { field: 'archived' };
             out.archived = body.archived;
         }
+        if (body.semesterId !== undefined) {
+            const semesterId = body.semesterId === null ? null : idParam(body.semesterId);
+            if (semesterId === null && body.semesterId !== null) return { field: 'semesterId' };
+            out.semester_id = semesterId;
+        }
+        if (body.credits !== undefined) {
+            const ok = body.credits === null || (typeof body.credits === 'number' && body.credits >= 0 && body.credits <= 60);
+            if (!ok) return { field: 'credits' };
+            out.credits = body.credits === null ? null : Math.round(body.credits * 10) / 10;
+        }
         return { values: out };
     }
 
     router.post('/subjects', async (req, res) => {
         const { field, values } = cleanSubject(req.body || {}, false);
         if (field) return invalid(res, field);
+        if (values.semester_id && !(await ownedSemester(pool, req.user.userId, values.semester_id))) return notFound(res);
         if (await refuseOverLimit(pool, res, req.account, 'subjects')) return;
         let color = values.color ?? null;
         if (values.color === undefined) {
@@ -325,7 +340,10 @@ module.exports = ({ pool, realtime, loadTask }) => {
             color = COLORS.find((c) => !used.has(c)) ?? COLORS[0];
         }
         try {
-            const row = await insertSubject(pool, { userId: req.user.userId, name: values.name, emoji: values.emoji ?? null, color });
+            const row = await insertSubject(pool, {
+                userId: req.user.userId, name: values.name, emoji: values.emoji ?? null, color,
+                semesterId: values.semester_id ?? null, credits: values.credits ?? null,
+            });
             res.status(201).json(subjectView(row));
         } catch (err) {
             if (err.code === '23505') return fail(res, 400, 'subject_exists', 'A subject with this name exists');
@@ -341,6 +359,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (field) return invalid(res, field);
         const keys = Object.keys(values);
         if (keys.length === 0) return invalid(res, 'body');
+        if (values.semester_id && !(await ownedSemester(pool, userId, values.semester_id))) return notFound(res);
         const recolour = values.color !== undefined;
         let row;
         try {
