@@ -179,6 +179,7 @@ function startUsageCleanup(db, everyMs) {
 // Withdrawing the consent: the person's marks go at once
 async function withdrawUsage(db, userId) {
     await db.query("DELETE FROM usage_seen WHERE user_id = $1", [userId]);
+    await db.query("DELETE FROM active_days WHERE user_id = $1", [userId]);
     forgetUsageAccount(userId);
 }
 
