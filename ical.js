@@ -1,7 +1,7 @@
 // The course timetable from an iCal link (university mode; the university counterpart to untis.js).
 // Mounted at /api/ical, behind authenticateToken + requirePro. utils/ical.js fetches and parses.
 //
-//   GET    /api/ical              → { connected, host?, lastSyncedAt?, lastError? }
+//   GET    /api/ical              → { available, connected, host?, lastSyncedAt?, lastError? } (available: UNTIS_SECRET set)
 //   PUT    /api/ical { url }      → fetched once now (a failure is said at once, nothing stored), then stored
 //   DELETE /api/ical              → the link and every lesson gone (204)
 //   POST   /api/ical/sync         → fetch again now (at most once a minute)
@@ -12,6 +12,8 @@
 const express = require("express");
 const { rateLimit } = require("express-rate-limit");
 const ical = require("./utils/ical");
+// the link is sealed like the Untis iCal link (AES-256-GCM, key UNTIS_SECRET): university links carry a private token
+const { canStorePasswords, seal, open } = require("./utils/untis");
 
 const FRESH_MS = 24 * 3600 * 1000;
 const RETRY_MS = 3600 * 1000;
@@ -27,9 +29,11 @@ const day = (value) => (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(
     && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value ? value : null);
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 
+// like Untis: only the link's host, never the link
 function status(row) {
-    if (!row) return { connected: false };
-    return { connected: true, host: new URL(row.url).hostname, lastSyncedAt: row.last_synced_at, lastError: row.last_error };
+    const available = canStorePasswords();
+    if (!row) return { available, connected: false };
+    return { available, connected: true, host: available ? new URL(open(row.url)).hostname : null, lastSyncedAt: row.last_synced_at, lastError: row.last_error };
 }
 
 module.exports = function icalRouter({ pool }) {
@@ -84,9 +88,9 @@ module.exports = function icalRouter({ pool }) {
         const job = (async () => {
             tried.set(userId, Date.now());
             const row = await feed(userId);
-            if (!row) return;
+            if (!row || !canStorePasswords()) return;
             try {
-                await store(userId, await load(userId, row.url));
+                await store(userId, await load(userId, open(row.url)));
             } catch (err) {
                 if (!(err instanceof ical.IcalError)) throw err;
                 await pool.query("UPDATE ical_feeds SET last_error = $2 WHERE user_id = $1", [userId, err.code]);
@@ -102,6 +106,7 @@ module.exports = function icalRouter({ pool }) {
 
     router.put("/", fetchLimit, async (req, res) => {
         const userId = req.user.userId;
+        if (!canStorePasswords()) return fail(res, 503, "ICAL_UNAVAILABLE");
         const url = ical.validUrl(req.body?.url);
         if (!url) return fail(res, 400, "INVALID_INPUT", "url");
         let lessons;
@@ -111,13 +116,16 @@ module.exports = function icalRouter({ pool }) {
             if (!(err instanceof ical.IcalError)) throw err;
             return fail(res, err.code === "ICAL_UNREACHABLE" ? 502 : 400, err.code);
         }
-        await store(userId, lessons, url);
+        // a sync of the old link still running would otherwise overwrite these lessons
+        await syncing.get(userId)?.catch(() => {});
+        await store(userId, lessons, seal(url));
         res.json(status(await feed(userId)));
     });
 
     router.delete("/", async (req, res) => {
-        await pool.query("DELETE FROM ical_lessons WHERE user_id = $1", [req.user.userId]);
+        // the link first: a sync finishing in between then finds no feed and stores nothing
         await pool.query("DELETE FROM ical_feeds WHERE user_id = $1", [req.user.userId]);
+        await pool.query("DELETE FROM ical_lessons WHERE user_id = $1", [req.user.userId]);
         res.status(204).end();
     });
 

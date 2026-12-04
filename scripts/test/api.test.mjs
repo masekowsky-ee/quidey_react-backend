@@ -6030,10 +6030,15 @@ describe("iCal: the course timetable (university mode)", () => {
     // calendar.test reaches the fake WebUntis (ICAL_TEST_BASE); every other host is fetched for real, guarded
     const LINK = "https://calendar.test/WebUntis/Ical.do?key=abc";
     const lessonsOf = (who, from = today, to = today) => call("GET", `/api/ical/lessons?from=${from}&to=${to}`, null, who.token);
+    // a link sealed as the server does it (the server's UNTIS_SECRET, set in before())
+    const seal = (url) => {
+        process.env.UNTIS_SECRET = "a-test-secret-for-untis-that-is-long-enough";
+        return createRequire(import.meta.url)("../../utils/untis.js").seal(url);
+    };
 
     test("a link is fetched once and stored; the lessons show in the account's own days, only to it", async () => {
         const ina = await member("icalina");
-        assert.deepEqual((await call("GET", "/api/ical", null, ina.token)).data, { connected: false });
+        assert.deepEqual((await call("GET", "/api/ical", null, ina.token)).data, { available: true, connected: false });
         const r = await call("PUT", "/api/ical", { url: LINK.replace("https://", "webcal://") }, ina.token);
         assert.equal(r.status, 200, JSON.stringify(r.data));
         assert.equal(r.data.connected, true);
@@ -6042,6 +6047,9 @@ describe("iCal: the course timetable (university mode)", () => {
         assert.equal(r.data.lastError, null);
         const lessons = (await lessonsOf(ina)).data.lessons;
         assert.deepEqual(lessons.map(l => [l.subject, l.start, l.end, l.room]), [["Biologie", "10:00", "10:45", "Lab"]]);
+        // the link is stored sealed, never as written
+        const [stored] = await sql("SELECT url FROM ical_feeds WHERE user_id = $1", [ina.id]);
+        assert.ok(!stored.url.includes("calendar.test"));
         const [row] = await sql("SELECT uid, title FROM ical_lessons WHERE user_id = $1", [ina.id]);
         assert.deepEqual(row, { uid: "x1", title: "Biologie" });
         const ivo = await member("icalivo");
@@ -6080,7 +6088,7 @@ describe("iCal: the course timetable (university mode)", () => {
         const synced = await call("POST", "/api/ical/sync", null, ilse.token);
         assert.equal(synced.status, 200);
         assert.deepEqual((await sql("SELECT uid FROM ical_lessons WHERE user_id = $1", [ilse.id])).map(r => r.uid), ["x1"]);
-        await sql("UPDATE ical_feeds SET url = 'https://calendar.test/WebUntis/Ical.do?key=nope', last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        await sql("UPDATE ical_feeds SET url = $2, last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id, seal("https://calendar.test/WebUntis/Ical.do?key=nope")]);
         const failed = await call("POST", "/api/ical/sync", null, ilse.token);
         assert.equal(failed.status, 200);
         assert.equal(failed.data.lastError, "ICAL_UNREACHABLE");
@@ -6093,7 +6101,7 @@ describe("iCal: the course timetable (university mode)", () => {
         assert.equal((await call("DELETE", "/api/ical", null, iris.token)).status, 204);
         assert.equal((await sql("SELECT count(*)::int AS n FROM ical_feeds WHERE user_id = $1", [iris.id]))[0].n, 0);
         assert.equal((await sql("SELECT count(*)::int AS n FROM ical_lessons WHERE user_id = $1", [iris.id]))[0].n, 0);
-        assert.deepEqual((await call("GET", "/api/ical", null, iris.token)).data, { connected: false });
+        assert.deepEqual((await call("GET", "/api/ical", null, iris.token)).data, { available: true, connected: false });
         const ian = await member("icalian", { pro: false });
         assert.equal((await call("GET", "/api/ical", null, ian.token)).status, 403);
         assert.equal((await call("PUT", "/api/ical", { url: LINK }, ian.token)).status, 403);

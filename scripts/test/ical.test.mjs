@@ -23,7 +23,7 @@ test("private, loopback, link-local, CGNAT and unspecified addresses are blocked
         "127.0.0.1", "127.255.0.9", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "0.1.2.3",
         "100.64.0.1", "100.127.255.255", "224.0.0.1", "255.255.255.255",
         "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "fe80::1%en0", "febf::1", "ff02::1",
-        "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "::ffff:a9fe:a9fe", "0:0:0:0:0:ffff:c0a8:0101", "::127.0.0.1", "64:ff9b::7f00:1",
+        "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "::ffff:a9fe:a9fe", "0:0:0:0:0:ffff:c0a8:0101", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::7f00:1",
         "localhost", "not-an-ip",
     ];
     for (const address of blocked) assert.equal(ical.isBlockedAddress(address), true, address);
@@ -115,4 +115,27 @@ test("fetching follows redirects by hand, checks each one, and stops at 3 redire
     await fails("/big.ics", "ICAL_TOO_LARGE");
     await fails("/page", "ICAL_NOT_ICAL");
     await fails("/missing", "ICAL_UNREACHABLE");
+});
+
+test("rules from long ago jump to the window: fast, and COUNT still counts the dates jumped over", () => {
+    const event = (uid, start, rule) => ["BEGIN:VEVENT", `UID:${uid}`, `DTSTART:${start}`, `DTEND:${start.replace(/T(\d\d)/, (_, h) => `T${String(+h + 1).padStart(2, "0")}`)}`, `RRULE:${rule}`, "SUMMARY:x", "END:VEVENT"].join("\r\n");
+    const window = { from: Date.parse("2026-09-01T00:00:00Z"), to: Date.parse("2026-10-13T00:00:00Z") };
+    // a 2 MB feed of rules from the year 1 that end before the window: nothing, at once
+    const hostile = Array.from({ length: 13000 }, (_, i) => event(`h${i}`, "00010101T100000Z", "FREQ=WEEKLY;UNTIL=20200101T000000Z;BYDAY=MO,TU,WE,TH,FR,SA,SU")).join("\r\n");
+    let started = performance.now();
+    assert.deepEqual(ical.parseIcs(hostile, window), []);
+    assert.ok(performance.now() - started < 1000, `took ${performance.now() - started} ms`);
+    // from the year 1 without an end: the Mondays in the window
+    started = performance.now();
+    const old = ical.parseIcs(event("o", "00010101T100000Z", "FREQ=WEEKLY;BYDAY=MO"), window);
+    assert.ok(performance.now() - started < 100);
+    assert.deepEqual(old.map(l => at(l.startsAt)), ["2026-09-07T10:00:00.000Z", "2026-09-14T10:00:00.000Z", "2026-09-21T10:00:00.000Z", "2026-09-28T10:00:00.000Z", "2026-10-05T10:00:00.000Z", "2026-10-12T10:00:00.000Z"]);
+    // Mondays from 5 January, 40 times: the 40th is 5 October
+    const counted = ical.parseIcs(event("c", "20260105T080000Z", "FREQ=WEEKLY;COUNT=40"), window);
+    assert.deepEqual(counted.map(l => at(l.startsAt)), ["2026-09-07T08:00:00.000Z", "2026-09-14T08:00:00.000Z", "2026-09-21T08:00:00.000Z", "2026-09-28T08:00:00.000Z", "2026-10-05T08:00:00.000Z"]);
+    // Tuesday start, MO+TH, every other week, 30 times: the first week has only the Thursday
+    const twice = ical.parseIcs(event("t", "20260106T080000Z", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;COUNT=30"), { from: Date.parse("2026-01-01T00:00:00Z"), to: Date.parse("2027-01-01T00:00:00Z") });
+    const late = ical.parseIcs(event("t", "20260106T080000Z", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;COUNT=30"), window);
+    assert.deepEqual(late.map(l => at(l.startsAt)), twice.map(l => at(l.startsAt)).filter(s => s >= "2026-09-01" && s < "2026-10-13"));
+    assert.equal(twice.length, 30);
 });

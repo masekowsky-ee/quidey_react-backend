@@ -1,5 +1,6 @@
 -- 064: the course timetable from an iCal link (university mode; utils/ical.js, ical.js).
--- ical_feeds: one link per account and how its last fetch went. ical_lessons: the lectures of the
+-- ical_feeds: one link per account (url sealed with AES-256-GCM, key UNTIS_SECRET, like the Untis link)
+-- and how its last fetch went. ical_lessons: the lectures of the
 -- current semester window, expanded from the file; a sync replaces them all.
 -- Safe to run again.
 

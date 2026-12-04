@@ -65,7 +65,8 @@ function isBlockedAddress(address) {
     const zeros = (n) => h.slice(0, n).every(x => x === 0);
     if (zeros(5) && h[5] === 0xffff) return blockedV4(v4Of(h)); // IPv4-mapped
     if (zeros(6)) return true; // ::, ::1 and the old IPv4-compatible form
-    if (h[0] === 0x64 && h[1] === 0xff9b && zeros(0)) return blockedV4(v4Of(h)); // NAT64
+    // NAT64: 64:ff9b::/96 and the local-use 64:ff9b:1::/48 both carry the IPv4 address in the last 32 bits
+    if (h[0] === 0x64 && h[1] === 0xff9b) return blockedV4(v4Of(h));
     return (h[0] & 0xfe00) === 0xfc00 || (h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xff00) === 0xff00;
 }
 
@@ -174,7 +175,8 @@ function wallToUtc(wall, timeZone) {
 function readTime(value, params, defaultZone) {
     const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/.exec(String(value).trim());
     if (!m) return null;
-    const wall = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
+    // setUTCFullYear: Date.UTC would read the years 0-99 as 1900-1999
+    const wall = new Date(Date.UTC(2000, +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0))).setUTCFullYear(+m[1]);
     if (Number.isNaN(wall)) return null;
     const zone = m[7] ? "UTC" : params.TZID && formatIn(params.TZID) ? params.TZID : defaultZone;
     return { wall, date: !m[4], zone };
@@ -238,8 +240,13 @@ function* starts(event, start, skipped, from, to) {
     const days = (rule.BYDAY ? rule.BYDAY.split(",").map(d => RULE_DAYS.indexOf(d.trim().slice(-2).toUpperCase())).filter(d => d >= 0) : [startDay]);
     const offsets = [...new Set(days.map(d => (d + 6) % 7))].sort((a, b) => a - b); // Monday first
     const weekStart = start.wall - ((startDay + 6) % 7) * DAY_MS;
-    let n = 0;
-    for (let week = 0; ; week += interval) {
+    // jump to the first week that can reach the window (each of its dates + 2 days ≥ from); the dates of the
+    // weeks jumped over still count for COUNT: those of the first week on or after DTSTART, then all of each week
+    const WEEK_MS = 7 * DAY_MS * interval;
+    const skippedWeeks = Math.max(0, Math.ceil((from - 8 * DAY_MS - weekStart) / WEEK_MS));
+    let n = skippedWeeks === 0 ? 0 : offsets.filter(offset => weekStart + offset * DAY_MS >= start.wall).length + (skippedWeeks - 1) * offsets.length;
+    if (n >= count) return;
+    for (let week = skippedWeeks * interval; ; week += interval) {
         for (const offset of offsets) {
             const wall = weekStart + (week * 7 + offset) * DAY_MS;
             if (wall < start.wall) continue;
