@@ -139,7 +139,7 @@ before(async () => {
             GOOGLE_CLIENT_IDS: GOOGLE_CLIENT,
             // the AI answers from fixed replies (utils/ai.js), never the real API; "AI_FAIL" in the input fails
             ANTHROPIC_API_KEY: "", AI_FAKE: JSON.stringify(AI_FAKE), QUOTA_SCAN: "1", QUOTA_AI_LINE: "5",
-            UNTIS_TEST_BASE: fakeUntis.base, UNTIS_SECRET: "a-test-secret-for-untis-that-is-long-enough",
+            UNTIS_TEST_BASE: fakeUntis.base, ICAL_TEST_BASE: fakeUntis.base, UNTIS_SECRET: "a-test-secret-for-untis-that-is-long-enough",
             GOOGLE_TEST_CERTS: JSON.stringify({ [GOOGLE_KID]: GOOGLE_KEY.publicKey.export({ type: "spki", format: "pem" }) }),
         },
     });
@@ -6022,5 +6022,80 @@ describe("Untis: the timetable in the calendar", () => {
         assert.equal((await call("GET", "/api/untis", null, uma.token)).status, 403);
         const vic = await member("untisvic");
         assert.equal((await call("GET", "/api/untis/lessons?from=2026-01-01&to=2026-12-31", null, vic.token)).status, 400);
+    });
+});
+
+describe("iCal: the course timetable (university mode)", () => {
+    const today = iso(new Date());
+    // calendar.test reaches the fake WebUntis (ICAL_TEST_BASE); every other host is fetched for real, guarded
+    const LINK = "https://calendar.test/WebUntis/Ical.do?key=abc";
+    const lessonsOf = (who, from = today, to = today) => call("GET", `/api/ical/lessons?from=${from}&to=${to}`, null, who.token);
+
+    test("a link is fetched once and stored; the lessons show in the account's own days, only to it", async () => {
+        const ina = await member("icalina");
+        assert.deepEqual((await call("GET", "/api/ical", null, ina.token)).data, { connected: false });
+        const r = await call("PUT", "/api/ical", { url: LINK.replace("https://", "webcal://") }, ina.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.connected, true);
+        assert.equal(r.data.host, "calendar.test");
+        assert.ok(r.data.lastSyncedAt);
+        assert.equal(r.data.lastError, null);
+        const lessons = (await lessonsOf(ina)).data.lessons;
+        assert.deepEqual(lessons.map(l => [l.subject, l.start, l.end, l.room]), [["Biologie", "10:00", "10:45", "Lab"]]);
+        const [row] = await sql("SELECT uid, title FROM ical_lessons WHERE user_id = $1", [ina.id]);
+        assert.deepEqual(row, { uid: "x1", title: "Biologie" });
+        const ivo = await member("icalivo");
+        assert.deepEqual((await lessonsOf(ivo)).data.lessons, []);
+        assert.equal((await call("POST", "/api/ical/sync", null, ivo.token)).status, 404);
+    });
+
+    test("bad, private and failing links are refused, nothing stored", async () => {
+        const ida = await member("icalida");
+        for (const url of ["http://calendar.test/x.ics", "ftp://calendar.test/x", `https://calendar.test/${"a".repeat(2000)}`, "", 5]) {
+            const r = await call("PUT", "/api/ical", { url }, ida.token);
+            assert.equal(r.status, 400, String(url).slice(0, 30));
+            assert.equal(r.data.field, "url");
+        }
+        for (const url of ["https://localhost/x.ics", "https://127.0.0.1/x.ics", "https://[::ffff:7f00:1]/x.ics", "https://10.0.0.1/x.ics"]) {
+            const r = await call("PUT", "/api/ical", { url }, ida.token);
+            assert.equal(r.status, 400, url);
+            assert.equal(r.data.code, "ICAL_BLOCKED", url);
+        }
+        const wrong = await call("PUT", "/api/ical", { url: "https://calendar.test/WebUntis/Ical.do?key=nope" }, ida.token);
+        assert.equal(wrong.status, 502);
+        assert.equal(wrong.data.code, "ICAL_UNREACHABLE");
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_feeds WHERE user_id = $1", [ida.id]))[0].n, 0);
+        assert.equal((await call("GET", "/api/ical/lessons?from=2026-01-01&to=2026-06-01", null, ida.token)).status, 400);
+        assert.equal((await call("GET", "/api/ical/lessons?from=2026-02-30&to=2026-03-01", null, ida.token)).status, 400);
+    });
+
+    test("a sync replaces every lesson; a failing one keeps them and notes the error", async () => {
+        const ilse = await member("icalilse");
+        await call("PUT", "/api/ical", { url: LINK }, ilse.token);
+        await sql(`INSERT INTO ical_lessons (user_id, uid, starts_at, ends_at, title) VALUES ($1, 'gone', now(), now() + interval '1 hour', 'Alt')`, [ilse.id]);
+        // within a minute: nothing fetched
+        await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_lessons WHERE user_id = $1", [ilse.id]))[0].n, 2);
+        await sql("UPDATE ical_feeds SET last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        const synced = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(synced.status, 200);
+        assert.deepEqual((await sql("SELECT uid FROM ical_lessons WHERE user_id = $1", [ilse.id])).map(r => r.uid), ["x1"]);
+        await sql("UPDATE ical_feeds SET url = 'https://calendar.test/WebUntis/Ical.do?key=nope', last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        const failed = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(failed.status, 200);
+        assert.equal(failed.data.lastError, "ICAL_UNREACHABLE");
+        assert.equal((await lessonsOf(ilse)).data.lessons.length, 1);
+    });
+
+    test("removing deletes the link and every lesson; without app access there is nothing", async () => {
+        const iris = await member("icaliris");
+        await call("PUT", "/api/ical", { url: LINK }, iris.token);
+        assert.equal((await call("DELETE", "/api/ical", null, iris.token)).status, 204);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_feeds WHERE user_id = $1", [iris.id]))[0].n, 0);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_lessons WHERE user_id = $1", [iris.id]))[0].n, 0);
+        assert.deepEqual((await call("GET", "/api/ical", null, iris.token)).data, { connected: false });
+        const ian = await member("icalian", { pro: false });
+        assert.equal((await call("GET", "/api/ical", null, ian.token)).status, 403);
+        assert.equal((await call("PUT", "/api/ical", { url: LINK }, ian.token)).status, 403);
     });
 });

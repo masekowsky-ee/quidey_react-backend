@@ -248,6 +248,7 @@ app.use("/api/notebook", authenticateToken);
 app.use("/api/usage", authenticateToken);
 app.use("/api/ai", authenticateToken);
 app.use("/api/untis", authenticateToken);
+app.use("/api/ical", authenticateToken);
 // requests the apps queue while offline carry an Idempotency-Key: a retry never makes a second one
 app.use(["/api/tasks", "/api/sessions"], idempotency(pool));
 
@@ -276,7 +277,7 @@ function requirePro(req, res, next) {
 // the beacon (/api/usage) it allows
 const OPEN_WITHOUT_ACCESS = new Set(["/api/profile/usage-consent"]);
 app.use(
-    ["/api/tasks", "/api/groups", "/api/sessions", "/api/notes", "/api/task-groups", "/api/friends", "/api/shared-sessions", "/api/task-shares", "/api/profiles", "/api/profile", "/api/event-types", "/api/stats", "/api/feed", "/api/progress", "/api/families", "/api/push", "/api/focus", "/api/routines", "/api/notebook", "/api/avatars", "/api/ai", "/api/untis"],
+    ["/api/tasks", "/api/groups", "/api/sessions", "/api/notes", "/api/task-groups", "/api/friends", "/api/shared-sessions", "/api/task-shares", "/api/profiles", "/api/profile", "/api/event-types", "/api/stats", "/api/feed", "/api/progress", "/api/families", "/api/push", "/api/focus", "/api/routines", "/api/notebook", "/api/avatars", "/api/ai", "/api/untis", "/api/ical"],
     (req, res, next) => (OPEN_WITHOUT_ACCESS.has((req.baseUrl + req.path).replace(/\/+$/, "")) ? next() : requirePro(req, res, next))
 );
 
@@ -323,6 +324,8 @@ app.use("/api/ai/scan", express.json({ limit: "15mb" }));
 app.use("/api/ai", require("./ai")({ pool, study: studyRouter.goals }));
 // the timetable from WebUntis (untis.js)
 app.use("/api/untis", require("./untis")({ pool }));
+// the course timetable from an iCal link, university mode (ical.js)
+app.use("/api/ical", require("./ical")({ pool }));
 
 // ---------- input checks ----------
 // Ids from the URL: a positive integer, or null (answered with 404 instead of a database error)

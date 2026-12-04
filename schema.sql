@@ -2830,3 +2830,23 @@ ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS semester_id integer REFEREN
 ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS credits numeric(5,1);
 ALTER TABLE public.subjects DROP CONSTRAINT IF EXISTS subjects_credits_check;
 ALTER TABLE public.subjects ADD CONSTRAINT subjects_credits_check CHECK (credits IS NULL OR (credits >= 0 AND credits <= 60));
+
+-- 064: the course timetable from an iCal link (see migrations/064_ical_feeds.sql)
+CREATE TABLE IF NOT EXISTS public.ical_feeds (
+    user_id integer NOT NULL PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
+    url text NOT NULL,
+    last_synced_at timestamp with time zone,
+    last_error text
+);
+
+CREATE TABLE IF NOT EXISTS public.ical_lessons (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    uid text NOT NULL,
+    starts_at timestamp with time zone NOT NULL,
+    ends_at timestamp with time zone NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    location text DEFAULT ''::text NOT NULL,
+    CONSTRAINT ical_lessons_unique UNIQUE (user_id, uid, starts_at),
+    CONSTRAINT ical_lessons_times_check CHECK (ends_at > starts_at)
+);
