@@ -1012,6 +1012,7 @@ CREATE TABLE public.users (
     banner text,
     avatar_emoji text,
     show_stats boolean DEFAULT true NOT NULL,
+    show_in_rankings boolean DEFAULT true NOT NULL,
     level integer DEFAULT 1 NOT NULL,
     avatar_frame text,
     profile_title text,

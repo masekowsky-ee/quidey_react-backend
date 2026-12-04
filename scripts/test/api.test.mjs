@@ -2343,9 +2343,9 @@ describe("progress: XP, levels and challenges", () => {
         assert.deepEqual(r.ranking.map(row => row.user.username), ["pia", "tom"]);
         assert.ok(r.ranking[0].weekXp > 0);
         assert.equal(r.ranking[1].me, true);
-        await sql("UPDATE users SET show_stats = false WHERE id = $1", [pia.id]);
+        await sql("UPDATE users SET show_in_rankings = false WHERE id = $1", [pia.id]);
         assert.deepEqual((await call("GET", "/api/progress/friends", null, tom.token)).data.ranking.map(row => row.user.username), ["tom"]);
-        await sql("UPDATE users SET show_stats = true WHERE id = $1", [pia.id]);
+        await sql("UPDATE users SET show_in_rankings = true WHERE id = $1", [pia.id]);
     });
 });
 
