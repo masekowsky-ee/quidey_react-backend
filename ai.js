@@ -9,6 +9,7 @@
 //        reminders, prio }, checked here like any input.
 // Only the line, today's date and the names of my event types go to Anthropic; nothing is kept.
 //   POST /api/ai/plan-exam  (everybody with app access, its own allowance, see below)
+//   POST /api/ai/goals/:id/shorten  (the same allowance, see below)
 //   POST /api/ai/assistant  (Max only, see below)
 //   POST /api/ai/scan       (see below)
 
@@ -277,6 +278,43 @@ const cleanExamParts = (raw) => (Array.isArray(raw?.parts) ? raw.parts : [])
     .filter(part => part.name)
     .slice(0, EXAM_PARTS_MAX);
 
+// ---------- shortening a plan that doesn't fit before the exam ----------
+// Only shorter estimates: every topic keeps at least 15 minutes, so the exam stays covered.
+const SHORTEN_FLOOR = 15;
+
+const SHORTEN_SCHEMA = {
+    type: "object",
+    properties: {
+        parts: { type: "array", items: { type: "object", properties: { id: { type: "integer" }, minutes: { type: "integer" } }, required: ["id", "minutes"], additionalProperties: false } },
+    },
+    required: ["parts"],
+    additionalProperties: false,
+};
+
+const SHORTEN_SYSTEM = `A student's study plan for one exam doesn't fit into the time left. You get the minutes available and the open parts with the minutes each still needs.
+Return new remaining minutes per part (by its id) so that their sum is at most the available minutes. Shorten where a part can most likely be learned faster or less deeply (details, extras), keep the basics and the review fuller. Never go below 15 minutes for a part and never above what it still needs.`;
+
+// The model's answer as a proposal: one entry per open part of this goal that gets shorter, its new
+// remaining minutes between the floor (or what is left, when less) and what is left now. The new
+// estimate is what was studied plus that, at least 15 (study.js cleanEstimate).
+function cleanShortening(raw, parts) {
+    const open = new Map(parts.filter(part => !part.doneAt && part.remaining > 0).map(part => [part.id, part]));
+    const proposal = [];
+    for (const answer of Array.isArray(raw?.parts) ? raw.parts : []) {
+        const part = open.get(answer?.id);
+        if (!part || !Number.isFinite(answer.minutes)) continue;
+        open.delete(part.id);
+        const wanted = Math.min(part.remaining, Math.max(Math.min(SHORTEN_FLOOR, part.remaining), Math.round(answer.minutes)));
+        const newEstimateMinutes = Math.min(part.estimateMinutes, Math.max(SHORTEN_FLOOR, part.credit + wanted));
+        if (newEstimateMinutes >= part.estimateMinutes) continue;
+        proposal.push({
+            id: part.id, name: part.name, estimateMinutes: part.estimateMinutes, remaining: part.remaining,
+            newEstimateMinutes, newRemaining: newEstimateMinutes - part.credit,
+        });
+    }
+    return proposal;
+}
+
 module.exports = function aiRouter({ pool, study }) {
     const router = express.Router();
     // days older than a week aren't needed any more
@@ -379,6 +417,53 @@ module.exports = function aiRouter({ pool, study }) {
             planned = false;
         }
         res.status(201).json({ goal: await study.goalDetail(userId, goalId), planned, examPlan: await quota.examPlanStatus(pool, req.account, userId) });
+    });
+
+    //   POST /api/ai/goals/:id/shorten → { proposal: { goalId, shortfall, availableMinutes, parts: [{ id, name, estimateMinutes,
+    //        remaining, newEstimateMinutes, newRemaining }] }, examPlan }: when the goal's plan doesn't fit before
+    //        its due date (the plan's shortfall), the AI proposes shorter estimates for its open parts.
+    //        Writes nothing: the app applies the proposal with PATCH /parts/:id and POST /replan once the
+    //        user confirms. 409 FITS when nothing is short (checked first, costs nothing); one use of the
+    //        exam_plan allowance like plan-exam, given back when the AI fails or proposes nothing.
+    router.post("/goals/:id/shorten", async (req, res) => {
+        const userId = req.user.userId;
+        const goalId = Number(req.params.id);
+        const goal = Number.isInteger(goalId) && goalId > 0 && goalId <= 2147483647 ? await study.goalDetail(userId, goalId) : null;
+        if (!goal) return res.status(404).json({ error: "Not found", code: "not_found" });
+        let current;
+        try {
+            current = await study.currentPlan(pool, userId);
+        } catch (err) {
+            if (err instanceof study.PlanInputError) return res.status(400).json({ error: "Invalid plan input", code: "invalid_input" });
+            throw err;
+        }
+        // an unplanned goal (done, archived, past) has no shortfall
+        const shortfall = current.result.shortfall[goalId] ?? 0;
+        if (shortfall <= 0) return res.status(409).json({ error: "The plan fits", code: "FITS" });
+        const open = goal.parts.filter(part => !part.doneAt && part.remaining > 0);
+        const availableMinutes = Math.max(0, open.reduce((sum, part) => sum + part.remaining, 0) - shortfall);
+
+        const booked = await quota.takeExamPlan(pool, req.account, userId);
+        if (!booked.ok) return quota.refuse(res, "exam_plan", booked);
+        let parts;
+        try {
+            const raw = await ask("shorten-plan", {
+                system: SHORTEN_SYSTEM,
+                content: [`Exam: ${goal.name}`, `Minutes available: ${availableMinutes}`, "Parts (id, name, minutes still needed):",
+                    ...open.map(part => `- ${part.id}: ${part.name} (${part.remaining})`)].join("\n"),
+                schema: SHORTEN_SCHEMA,
+                model: modelFor(req.account),
+                maxTokens: 2000,
+                timeoutMs: 30000,
+            });
+            parts = cleanShortening(raw, goal.parts);
+            if (parts.length === 0) throw new AiError("AI_FAILED", "nothing shortened");
+        } catch (err) {
+            await quota.giveBack(pool, userId, "exam_plan", booked.day).catch(() => {});
+            if (err instanceof AiError) return aiErrorResponse(res, err);
+            throw err;
+        }
+        res.json({ proposal: { goalId, shortfall, availableMinutes, parts }, examPlan: await quota.examPlanStatus(pool, req.account, userId) });
     });
 
     //   POST /api/ai/assistant { messages: [{ role: 'user' | 'assistant', content }], language: 'de' | 'en' }
@@ -485,3 +570,4 @@ module.exports.validTime = validTime;
 module.exports.cleanScan = cleanScan;
 module.exports.readExamRequest = readExamRequest;
 module.exports.cleanExamParts = cleanExamParts;
+module.exports.cleanShortening = cleanShortening;

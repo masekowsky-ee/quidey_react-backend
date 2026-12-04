@@ -51,3 +51,28 @@ test("modelFor: Pro gets AI_MODEL_PRO (Sonnet by default), everybody else AI_MOD
         }
     }
 });
+
+test("shortening a plan: only the goal's open parts, shortened, at least 15 minutes left (or what is left)", () => {
+    const { cleanShortening } = require("../../ai.js");
+    const parts = [
+        { id: 1, name: "Grenzwerte", estimateMinutes: 120, credit: 30, remaining: 90, doneAt: null },
+        { id: 2, name: "Integrale", estimateMinutes: 200, credit: 0, remaining: 200, doneAt: null },
+        { id: 3, name: "Reihen", estimateMinutes: 60, credit: 50, remaining: 10, doneAt: null },
+        { id: 4, name: "Fertig", estimateMinutes: 60, credit: 60, remaining: 0, doneAt: "2026-11-01" },
+    ];
+    assert.deepEqual(cleanShortening({ parts: [
+        { id: 1, minutes: 60.4 },   // shortened
+        { id: 2, minutes: 1 },      // to the floor of 15
+        { id: 2, minutes: 100 },    // a second answer for a part is ignored
+        { id: 3, minutes: 0 },      // 10 left is already under the floor: unchanged, left out
+        { id: 4, minutes: 0 },      // done: not the AI's to change
+        { id: 99, minutes: 10 },    // not this goal's part
+        { id: "1", minutes: "x" },
+    ] }, parts), [
+        { id: 1, name: "Grenzwerte", estimateMinutes: 120, remaining: 90, newEstimateMinutes: 90, newRemaining: 60 },
+        { id: 2, name: "Integrale", estimateMinutes: 200, remaining: 200, newEstimateMinutes: 15, newRemaining: 15 },
+    ]);
+    // longer is not shorter: unchanged parts are left out
+    assert.deepEqual(cleanShortening({ parts: [{ id: 1, minutes: 500 }] }, parts), []);
+    assert.deepEqual(cleanShortening(null, parts), []);
+});

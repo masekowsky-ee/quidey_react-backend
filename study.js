@@ -1273,7 +1273,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
         res.json({ estimates, aiUsed, aiFailed });
     });
 
-    // for the AI's "Plan an exam" (ai.js), which makes goals and plans them the same way
-    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, PlanInputError };
+    // for the AI's "Plan an exam" and "Shorten" (ai.js), which make, plan and read goals the same way
+    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError };
     return router;
 };

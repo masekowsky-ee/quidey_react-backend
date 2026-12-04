@@ -41,6 +41,8 @@ const AI_FAKE = {
     },
     "homework-minutes": { minutes: 45 },
     "plan-exam": { parts: [{ name: "Grenzwerte", minutes: 5 }, { name: "Integrale", minutes: 5000 }, { name: " ", minutes: 60 }, { name: "Reihen", minutes: 90 }] },
+    // part ids the test gives its goal's parts (SHORTEN_IDS), and one that isn't the goal's
+    "shorten-plan": { parts: [{ id: 2000000001, minutes: 300 }, { id: 2000000002, minutes: 5 }, { id: 1, minutes: 15 }] },
     scan: {
         plan: {
             name: "Biologie Klausur", kind: "exam", due: "2099-03-02", subject: "Biologie",
@@ -5614,6 +5616,43 @@ describe("AI: plan an exam from its date and topics", () => {
         assert.equal(r.status, 201, JSON.stringify(r.data));
         assert.deepEqual([r.data.goal.name, r.data.goal.due, r.data.goal.examPeriodId], ["LA", daysFromToday(30), period.id]);
         assert.deepEqual([r.data.examPlan.used, r.data.examPlan.period], [1, "day"]);
+    });
+
+    test("shorten: only when the plan doesn't fit, a proposal for the goal's own parts, nothing written", async () => {
+        const kim = await freeUser("shortenkim");
+        const subject = await subjectOf(kim);
+        const newGoal = async (name, minutes) => (await call("POST", `${S}/goals`, {
+            subjectId: subject.id, name, kind: "exam", due: daysFromToday(3), planMode: "days",
+            parts: minutes.map((estimateMinutes, i) => ({ name: `T${i}`, estimateMinutes })),
+        }, kim.token)).data;
+        const small = await newGoal("Klein", [30]);
+        assert.equal((await call("POST", `/api/ai/goals/${small.id}/shorten`, null, kim.token)).data.code, "FITS");
+        await call("DELETE", `${S}/goals/${small.id}`, null, kim.token);
+
+        const big = await newGoal("Analysis", [1200, 600]);
+        const [a, b] = big.parts;
+        // the fake AI answers for these ids (AI_FAKE "shorten-plan")
+        await sql("UPDATE goal_parts SET id = 2000000001 WHERE id = $1", [a.id]);
+        await sql("UPDATE goal_parts SET id = 2000000002 WHERE id = $1", [b.id]);
+        const preview = (await call("GET", `${S}/plan`, null, kim.token)).data;
+        assert.ok(preview.shortfall[big.id] > 0);
+
+        const other = await freeUser("shortenkimtwo");
+        assert.equal((await call("POST", `/api/ai/goals/${big.id}/shorten`, null, other.token)).status, 404);
+        assert.equal((await call("POST", "/api/ai/goals/x/shorten", null, kim.token)).status, 404);
+
+        const r = await call("POST", `/api/ai/goals/${big.id}/shorten`, null, kim.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.proposal.shortfall, preview.shortfall[big.id]);
+        assert.deepEqual(r.data.proposal.parts.map(p => [p.id, p.newEstimateMinutes]), [[2000000001, 300], [2000000002, 15]]);
+        assert.equal(r.data.examPlan.used, 1);
+        const parts = await sql("SELECT estimate_minutes FROM goal_parts WHERE id IN (2000000001, 2000000002) ORDER BY id");
+        assert.deepEqual(parts.map(p => p.estimate_minutes), [1200, 600], "nothing written");
+
+        // the AI failing gives the use back
+        await call("PATCH", `${S}/goals/${big.id}`, { name: "AI_FAIL" }, kim.token);
+        assert.equal((await call("POST", `/api/ai/goals/${big.id}/shorten`, null, kim.token)).status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, kim.token)).data.examPlan.used, 1);
     });
 });
 
