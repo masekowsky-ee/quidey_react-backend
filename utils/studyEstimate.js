@@ -112,6 +112,7 @@ function parseEstimates(response, count) {
 }
 
 const MAX_EXAMPLES = 15;
+const REAL_TIME = 'Students usually underestimate: include getting started, short breaks and checking the work, and estimate for this student, not an ideal one.';
 
 // "Parts this student finished before" lines for a prompt: names and the minutes they really took
 // (examples: [{ name, minutes }], at most MAX_EXAMPLES); nothing without examples.
@@ -134,6 +135,7 @@ async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, ex
             `Subject: ${subjectName}`,
             `Kind: ${kind}`,
             `Days until due: ${daysUntilDue}`,
+            REAL_TIME,
             ...exampleLines(examples),
             'Parts (index: name):',
             ...parts.map((p, i) => `${i}: ${p}`),
@@ -178,5 +180,5 @@ function wantsAi({ ai, aiAuto }) {
 
 module.exports = {
     pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS,
-    paceFactor, withPace, pacedEstimates, exampleLines, MAX_EXAMPLES,
+    paceFactor, withPace, pacedEstimates, exampleLines, REAL_TIME, MAX_EXAMPLES,
 };

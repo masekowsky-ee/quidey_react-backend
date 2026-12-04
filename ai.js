@@ -18,7 +18,7 @@ const express = require("express");
 const quota = require("./utils/quota");
 const { ask, available, AiError, aiErrorResponse, modelFor } = require("./utils/ai");
 const { hasAiAccess, hasAssistant } = require("./utils/access");
-const { withPace, exampleLines } = require("./utils/studyEstimate");
+const { withPace, exampleLines, REAL_TIME } = require("./utils/studyEstimate");
 const assistant = require("./utils/assistant");
 
 const TASK_COLORS = ["red", "orange", "yellow", "green", "teal", "blue", "violet", "pink"];
@@ -161,7 +161,7 @@ const SCAN_SCHEMA = {
 };
 
 const SCAN_SYSTEM = `You read a student's study material (lecture notes, a script, a syllabus, an exam plan, a worksheet, a timetable, a photo of a board or a page) and turn it into what they ask for. Write in the language of the material.
-- plan: a study goal: its name, kind (exam, assignment, presentation, other), the due date when the material states one (YYYY-MM-DD, resolved against today), the subject, and the topics to learn as parts in a sensible learning order, each with realistic minutes for a student to learn it (15 to 600). Only when asked for, else null.
+- plan: a study goal: its name, kind (exam, assignment, presentation, other), the due date when the material states one (YYYY-MM-DD, resolved against today), the subject, and the topics to learn as parts in a sensible learning order, each with realistic minutes for a student to learn it (15 to 600). ${REAL_TIME} Only when asked for, else null.
 - notes: study notes with a short title and a body in this line format, one item per line: "# " heading, "## " subheading, "- " bullet, "- [ ] " a checklist item of what to learn or do, "1. " numbered, "> " quote; **bold** for key terms. Summarise and structure, don't copy whole paragraphs. Only when asked for, else null.
 - entries: dated things in the material (exams, deadlines, appointments, lessons) as tasks or events: an event has a time or a time span, a task is something to hand in or do by a day. Dates YYYY-MM-DD resolved against today, times HH:MM. Only when asked for, else [].
 Never invent dates, times or topics the material doesn't contain.`;
@@ -299,7 +299,8 @@ const EXAM_PLAN_SCHEMA = {
 
 const EXAM_PLAN_SYSTEM = `You plan a student's learning for one exam. You get the subject, the days until the exam and the topics the student listed.
 Return the topics as parts in a sensible learning order (basics first), each with realistic minutes for an average student to learn it well (15 to 1200).
-Keep the student's topics and their wording and language; split a topic only when it is clearly too big for one part, merge only exact duplicates. Add no topics of your own and no review part (the app adds one).`;
+Keep the student's topics and their wording and language; split a topic only when it is clearly too big for one part, merge only exact duplicates. Add no topics of your own and no review part (the app adds one).
+${REAL_TIME}`;
 
 // { subjectId, due, topics, name?, examPeriodId? } as sent: { topics, name } or { field } when invalid.
 // due and examPeriodId are checked with the goal (study.js prepareGoal).

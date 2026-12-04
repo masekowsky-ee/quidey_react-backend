@@ -169,7 +169,7 @@ test('pacedEstimates scales only the AI estimates', () => {
     assert.deepEqual(pacedEstimates(e, 1.4), [{ minutes: 140, source: 'ai' }, { minutes: 100, source: 'history' }, { minutes: 20, source: 'pages' }]);
 });
 
-test('askAi puts past parts in the prompt', async () => {
+test('askAi puts past parts in the prompt, and asks for real study time', async () => {
     let body;
     const c = { messages: { create: async (b) => { body = b; return { content: [] }; } } };
     await askAi(args(c, { examples: [{ name: 'S. 1-20', minutes: 45 }] }));
@@ -177,6 +177,7 @@ test('askAi puts past parts in the prompt', async () => {
     assert.ok(text.includes('Parts this student finished before (name: minutes it really took):'));
     assert.ok(text.includes('S. 1-20: 45'));
     assert.ok(text.indexOf('S. 1-20: 45') < text.indexOf('Parts (index: name):'));
+    assert.ok(text.includes('Students usually underestimate'));
     await askAi(args(c));
     text = body.messages[0].content;
     assert.ok(!text.includes('finished before'));
