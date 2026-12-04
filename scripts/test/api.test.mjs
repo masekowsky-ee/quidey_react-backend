@@ -40,6 +40,11 @@ const AI_FAKE = {
         color: "blue", eventType: "school", remindersMinutesBefore: [15, 99999], priority: null,
     },
     "homework-minutes": { minutes: 45 },
+    "scan-syllabus": { subjects: [
+        { name: " Mathe ", topics: ["Integrale", "Integrale", " ", "Reihen"] },
+        { name: "Leer", topics: [] },
+        { name: "Bio", topics: ["Zellatmung"] },
+    ] },
     "plan-exam": { parts: [{ name: "Grenzwerte", minutes: 5 }, { name: "Integrale", minutes: 5000 }, { name: " ", minutes: 60 }, { name: "Reihen", minutes: 90 }] },
     // part ids the test gives its goal's parts (SHORTEN_IDS), and one that isn't the goal's
     "shorten-plan": { parts: [{ id: 2000000001, minutes: 300 }, { id: 2000000002, minutes: 5 }, { id: 1, minutes: 15 }] },
@@ -5805,6 +5810,27 @@ describe("AI scan: a document, photos or a note into a plan, notes and entries",
         for (const body of bad) assert.equal((await call("POST", "/api/ai/scan", body, mo.token)).status, 400, JSON.stringify(body).slice(0, 80));
         assert.equal((await call("GET", "/api/ai/quota", null, mo.token)).data.scan.used, 0);
         assert.equal((await call("POST", "/api/ai/scan", { wants: ["notes"], source: { kind: "images", images: [{ data: PNG }] } }, mo.token)).status, 200);
+    });
+
+    test("a syllabus: for a free account too, on the exam-plan allowance, alone, given back when it fails", async () => {
+        const fin = await member("syllfin", { pro: false });
+        await sql("UPDATE users SET is_tester = true WHERE id = $1", [fin.id]);
+        const body = { wants: ["syllabus"], source: { kind: "images", images: [{ data: PNG }] } };
+        const r = await call("POST", "/api/ai/scan", body, fin.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.deepEqual(r.data.result, { subjects: [{ name: "Mathe", topics: ["Integrale", "Reihen"] }, { name: "Bio", topics: ["Zellatmung"] }] });
+        assert.deepEqual([r.data.examPlan.used, r.data.examPlan.max, r.data.examPlan.period], [1, 3, "month"]);
+        // the other wants stay Pro, and the syllabus isn't mixed with them
+        assert.equal((await call("POST", "/api/ai/scan", { ...body, wants: ["notes"] }, fin.token)).data.code, "PRO_REQUIRED");
+        assert.equal((await call("POST", "/api/ai/scan", { ...body, wants: ["syllabus", "notes"] }, fin.token)).status, 400);
+        const failed = await call("POST", "/api/ai/scan", { wants: ["syllabus"], source: { kind: "text", text: "AI_FAIL" } }, fin.token);
+        assert.equal(failed.status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, fin.token)).data.examPlan.used, 1);
+        for (let i = 0; i < 2; i++) assert.equal((await call("POST", "/api/ai/scan", body, fin.token)).status, 200);
+        const fourth = await call("POST", "/api/ai/scan", body, fin.token);
+        assert.equal(fourth.status, 429);
+        assert.deepEqual([fourth.data.code, fourth.data.kind], ["QUOTA_REACHED", "examPlan"]);
+        assert.equal((await call("GET", "/api/ai/quota", null, fin.token)).data.scan.used, 0, "not the Pro scan");
     });
 
     test("a failed scan gives the day's scan back", async () => {

@@ -6,12 +6,13 @@
 //   POST /api/ai/parse-entry { text } → { entry, quota }: a quick-entry line the app's own rules
 //        didn't understand, read by Claude (utils/ai.js). Uses one "aiLine" of the day (given back
 //        when the AI fails). entry = { kind, name, due, time, durationMinutes, color, eventTypeId,
-//        reminders, prio }, checked here like any input.
+//        reminders, prio, subject? }, checked here like any input; kind 'exam' (with subject and due)
+//        is an exam the app makes as a goal of that subject.
 // Only the line, today's date and the names of my event types go to Anthropic; nothing is kept.
 //   POST /api/ai/plan-exam  (everybody with app access, its own allowance, see below)
 //   POST /api/ai/goals/:id/shorten  (the same allowance, see below)
 //   POST /api/ai/assistant  (Max only, see below)
-//   POST /api/ai/scan       (see below)
+//   POST /api/ai/scan       (Pro; a syllabus for everybody with app access, see below)
 
 const express = require("express");
 const quota = require("./utils/quota");
@@ -44,9 +45,17 @@ const ENTRY_SCHEMA = {
     additionalProperties: false,
 };
 
+// a quick-entry line can also be an exam (the assistant's create_entry, utils/assistant.js, can't)
+const LINE_SCHEMA = {
+    ...ENTRY_SCHEMA,
+    properties: { ...ENTRY_SCHEMA.properties, kind: { type: "string", enum: ["task", "event", "reminder", "exam"] }, subject: nullable({ type: "string" }) },
+    required: [...ENTRY_SCHEMA.required, "subject"],
+};
+
 const ENTRY_SYSTEM = `You turn one line that a student typed or spoke into their planner into one planner entry.
 The line can be German or English and may be informal or come from speech recognition.
-- kind: "event" when the line has a time range or names an event type; "reminder" when it only asks to be reminded of something ("Erinnere mich…", "remind me…"); otherwise "task".
+- kind: "event" when the line has a time range or names an event type; "reminder" when it only asks to be reminded of something ("Erinnere mich…", "remind me…"); "exam" when it names an exam, test or Klausur/Prüfung/Klassenarbeit of a subject on a day; otherwise "task".
+- subject: for an exam the subject's name as written ("Mathe", "maths"), else null.
 - name: what the entry is about, in the line's language, without the words for date, time, colour, type, priority or reminder.
 - date: YYYY-MM-DD, resolved against today's date given below; a day without a year is the next such day on or after today; null when there is none.
 - time / endTime: HH:MM in 24 hours; null when there is none.
@@ -63,13 +72,16 @@ const validDate = (value) => {
     return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== value ? null : value;
 };
 const validTime = (value) => (typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : null);
+const cleanText = (value, max) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "");
 const minutesOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
 
 // the AI's answer as an entry the app can save: anything unknown or out of range is left out
 function cleanEntry(raw, { types, text }) {
-    const kind = ["task", "event", "reminder"].includes(raw?.kind) ? raw.kind : "task";
     const name = (typeof raw?.name === "string" ? raw.name : "").replace(/\s+/g, " ").trim().slice(0, 200) || text.trim().slice(0, 200);
     const due = validDate(raw?.date);
+    // an exam needs its subject (60: a subject's name, study.js) and its day, else it is a task
+    const subject = raw?.kind === "exam" && due ? cleanText(raw?.subject, 60) || null : null;
+    const kind = ["task", "event", "reminder"].includes(raw?.kind) ? raw.kind : subject ? "exam" : "task";
     const time = validTime(raw?.time);
     const end = validTime(raw?.endTime);
     let durationMinutes = Number.isInteger(raw?.durationMinutes) && raw.durationMinutes > 0 && raw.durationMinutes <= 24 * 60 ? raw.durationMinutes : null;
@@ -88,12 +100,14 @@ function cleanEntry(raw, { types, text }) {
         eventTypeId: type ? type.id : null,
         reminders,
         prio: PRIO[raw?.priority] ?? null,
+        ...(subject && { subject }),
     };
 }
 
 
 // ---------- scanning a document, photos, a note or pasted text ----------
-const SCAN_WANTS = ["plan", "notes", "entries"];
+// syllabus: asked for alone (it has its own allowance, see POST /scan)
+const SCAN_WANTS = ["plan", "notes", "entries", "syllabus"];
 const SCAN_PDF_MAX_BYTES = 10 * 1024 * 1024;
 const SCAN_PDF_MAX_PAGES = 20;
 const SCAN_IMAGES_MAX = 5;
@@ -206,8 +220,6 @@ async function scanContent(pool, userId, source) {
     return { error: [400, "INVALID_INPUT", "source"] };
 }
 
-const cleanText = (value, max) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "");
-
 // Claude's answer as something the app can show and create: only what was asked for, checked
 function cleanScan(raw, wants) {
     let plan = null;
@@ -241,6 +253,33 @@ function cleanScan(raw, wants) {
         : [];
     return { plan, notes, entries };
 }
+
+// ---------- a syllabus: the subjects and topics of a topic list ----------
+const SYLLABUS_SUBJECTS_MAX = 20;
+const SYLLABUS_TOPICS_MAX = 60;
+const SYLLABUS_NAME_MAX = 120;
+
+const SYLLABUS_SCHEMA = {
+    type: "object",
+    properties: {
+        subjects: { type: "array", items: { type: "object", properties: { name: { type: "string" }, topics: { type: "array", items: { type: "string" } } }, required: ["name", "topics"], additionalProperties: false } },
+    },
+    required: ["subjects"],
+    additionalProperties: false,
+};
+
+const SYLLABUS_SYSTEM = `You read a student's topic list (a syllabus, the topics of an exam, a course outline, a photo of one) and return the subjects it covers, each with its topics in the order given.
+Keep the material's wording and language, one topic per item; a list for one subject gives one subject. Add no subjects or topics of your own.`;
+
+// the model's answer: names cleaned (≤ 120 characters), empty and repeated topics dropped, a subject without topics left out
+const cleanSyllabus = (raw) => (Array.isArray(raw?.subjects) ? raw.subjects : [])
+    .map(subject => ({
+        name: cleanText(subject?.name, SYLLABUS_NAME_MAX),
+        topics: [...new Set((Array.isArray(subject?.topics) ? subject.topics : []).map(topic => cleanText(topic, SYLLABUS_NAME_MAX)).filter(Boolean))]
+            .slice(0, SYLLABUS_TOPICS_MAX),
+    }))
+    .filter(subject => subject.name && subject.topics.length)
+    .slice(0, SYLLABUS_SUBJECTS_MAX);
 
 // ---------- planning an exam from its date and topics ----------
 // a goal has at most 40 parts (study.js MAX_PARTS) and an exam gets a review part on top
@@ -497,6 +536,66 @@ module.exports = function aiRouter({ pool, study }) {
         }, { keepWhen: answered });
     });
 
+    //   POST /api/ai/scan { wants: ['plan'|'notes'|'entries'] | ['syllabus'], source } → { result: { plan, notes, entries }, quota }
+    //   source: { kind: 'pdf', data (base64), name } | { kind: 'images', images: [{ data }] } (≤ 5)
+    //         | { kind: 'note', noteId } (one of mine) | { kind: 'text', text }
+    // Pro only; uses the day's scan (given back when it fails). Nothing of it is stored here: the app shows the
+    // result and creates what the person keeps through the usual routes.
+    // wants ['syllabus'] (alone): a topic list → { result: { subjects: [{ name, topics: [string] }] }, examPlan }, at most
+    // 20 subjects of 60 topics, names ≤ 120 characters. Everybody with app access, on the exam_plan allowance and model
+    // like plan-exam (given back when the AI fails or finds nothing).
+    router.post("/scan", async (req, res) => {
+        const userId = req.user.userId;
+        const wants = Array.isArray(req.body?.wants) ? [...new Set(req.body.wants)] : [];
+        const syllabus = wants.includes("syllabus");
+        if (wants.length === 0 || wants.some(want => !SCAN_WANTS.includes(want)) || (syllabus && wants.length > 1)) {
+            return res.status(400).json({ error: "Say what to make", code: "INVALID_INPUT", field: "wants" });
+        }
+        if (!syllabus && !hasAiAccess(req.account)) return res.status(403).json({ error: "The AI features are part of Quidey Pro", code: "PRO_REQUIRED" });
+        const content = await scanContent(pool, userId, req.body?.source);
+        if (content.error) {
+            const [status, code, field] = content.error;
+            return res.status(status).json({ error: "This can't be scanned", code, field });
+        }
+        if (syllabus) {
+            const booked = await quota.takeExamPlan(pool, req.account, userId);
+            if (!booked.ok) return quota.refuse(res, "exam_plan", booked);
+            let subjects;
+            try {
+                const raw = await ask("scan-syllabus", {
+                    system: SYLLABUS_SYSTEM,
+                    content: [...content.blocks, { type: "text", text: "Make: the subjects and their topics." }],
+                    schema: SYLLABUS_SCHEMA,
+                    model: modelFor(req.account),
+                    maxTokens: 8000,
+                    timeoutMs: 90000,
+                });
+                subjects = cleanSyllabus(raw);
+                if (subjects.length === 0) throw new AiError("AI_FAILED", "no subjects");
+            } catch (err) {
+                await quota.giveBack(pool, userId, "exam_plan", booked.day).catch(() => {});
+                if (err instanceof AiError) return aiErrorResponse(res, err);
+                throw err;
+            }
+            return res.json({ result: { subjects }, examPlan: await quota.examPlanStatus(pool, req.account, userId) });
+        }
+        const { rows: [me] } = await pool.query(
+            `SELECT to_char(now() AT TIME ZONE COALESCE(timezone, 'Europe/Berlin'), 'YYYY-MM-DD') AS today FROM users WHERE id = $1`, [userId]);
+        await withQuota(req, res, "scan", async () => {
+            const raw = await ask("scan", {
+                system: SCAN_SYSTEM,
+                content: [
+                    ...content.blocks,
+                    { type: "text", text: `Today: ${me.today}.\nMake: ${wants.join(", ")}.` },
+                ],
+                schema: SCAN_SCHEMA,
+                maxTokens: 8000,
+                timeoutMs: 90000,
+            });
+            return { result: cleanScan(raw, wants) };
+        });
+    });
+
     // every other route is Pro only
     router.use((req, res, next) => {
         if (hasAiAccess(req.account)) return next();
@@ -520,45 +619,13 @@ module.exports = function aiRouter({ pool, study }) {
                     `My event types: ${types.length ? types.map(t => t.name).join(", ") : "(none)"}.`,
                     `Line: ${text}`,
                 ].join("\n"),
-                schema: ENTRY_SCHEMA,
+                schema: LINE_SCHEMA,
                 maxTokens: 1500,
             });
             return { entry: cleanEntry(raw, { types, text }) };
         });
     });
 
-
-    //   POST /api/ai/scan { wants: ['plan'|'notes'|'entries'], source } → { result: { plan, notes, entries }, quota }
-    //   source: { kind: 'pdf', data (base64), name } | { kind: 'images', images: [{ data }] } (≤ 5)
-    //         | { kind: 'note', noteId } (one of mine) | { kind: 'text', text }
-    // Uses the day's scan (given back when it fails). Nothing of it is stored here: the app shows the
-    // result and creates what the person keeps through the usual routes.
-    router.post("/scan", async (req, res) => {
-        const wants = Array.isArray(req.body?.wants) ? [...new Set(req.body.wants)] : [];
-        if (wants.length === 0 || wants.some(want => !SCAN_WANTS.includes(want))) {
-            return res.status(400).json({ error: "Say what to make", code: "INVALID_INPUT", field: "wants" });
-        }
-        const content = await scanContent(pool, req.user.userId, req.body?.source);
-        if (content.error) {
-            const [status, code, field] = content.error;
-            return res.status(status).json({ error: "This can't be scanned", code, field });
-        }
-        const { rows: [me] } = await pool.query(
-            `SELECT to_char(now() AT TIME ZONE COALESCE(timezone, 'Europe/Berlin'), 'YYYY-MM-DD') AS today FROM users WHERE id = $1`, [req.user.userId]);
-        await withQuota(req, res, "scan", async () => {
-            const raw = await ask("scan", {
-                system: SCAN_SYSTEM,
-                content: [
-                    ...content.blocks,
-                    { type: "text", text: `Today: ${me.today}.\nMake: ${wants.join(", ")}.` },
-                ],
-                schema: SCAN_SCHEMA,
-                maxTokens: 8000,
-                timeoutMs: 90000,
-            });
-            return { result: cleanScan(raw, wants) };
-        });
-    });
 
     return router;
 };
@@ -568,6 +635,7 @@ module.exports.ENTRY_SCHEMA = ENTRY_SCHEMA;
 module.exports.validDate = validDate;
 module.exports.validTime = validTime;
 module.exports.cleanScan = cleanScan;
+module.exports.cleanSyllabus = cleanSyllabus;
 module.exports.readExamRequest = readExamRequest;
 module.exports.cleanExamParts = cleanExamParts;
 module.exports.cleanShortening = cleanShortening;

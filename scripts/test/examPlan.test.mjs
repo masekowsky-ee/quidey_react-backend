@@ -76,3 +76,31 @@ test("shortening a plan: only the goal's open parts, shortened, at least 15 minu
     assert.deepEqual(cleanShortening({ parts: [{ id: 1, minutes: 500 }] }, parts), []);
     assert.deepEqual(cleanShortening(null, parts), []);
 });
+
+test("a syllabus: names up to 120 characters, empty and repeated topics dropped, at most 20 subjects of 60 topics", () => {
+    const { cleanSyllabus } = require("../../ai.js");
+    assert.deepEqual(cleanSyllabus({ subjects: [
+        { name: " Mathe\n", topics: ["Integrale", " Integrale ", "", 5, "x".repeat(130)] },
+        { name: "", topics: ["a"] },
+        { name: "Leer", topics: [] },
+        { name: "Bio", topics: "Zellen" },
+    ] }), [{ name: "Mathe", topics: ["Integrale", "x".repeat(120)] }]);
+    const big = cleanSyllabus({ subjects: Array.from({ length: 25 }, (_, i) => ({ name: `S${i}`, topics: Array.from({ length: 70 }, (_, j) => `T${j}`) })) });
+    assert.equal(big.length, 20);
+    assert.equal(big[0].topics.length, 60);
+    assert.deepEqual(cleanSyllabus(null), []);
+});
+
+test("quick entry read by the AI: an exam needs its subject and its day, else it is a task", () => {
+    const { cleanEntry } = require("../../ai.js");
+    const entry = (raw) => cleanEntry({ remindersMinutesBefore: [], ...raw }, { types: [], text: "x" });
+    assert.deepEqual(
+        [entry({ kind: "exam", name: "Mathe Klausur", subject: " Mathe ", date: "2027-02-12" })].map(e => [e.kind, e.name, e.subject, e.due]),
+        [["exam", "Mathe Klausur", "Mathe", "2027-02-12"]],
+    );
+    assert.deepEqual([entry({ kind: "exam", name: "Klausur", subject: "Mathe", date: null })].map(e => [e.kind, e.subject]), [["task", undefined]]);
+    assert.deepEqual([entry({ kind: "exam", name: "Klausur", subject: " ", date: "2027-02-12" })].map(e => [e.kind, e.subject]), [["task", undefined]]);
+    // a subject only belongs to an exam
+    assert.equal(entry({ kind: "task", name: "Lernen", subject: "Mathe", date: "2027-02-12" }).subject, undefined);
+    assert.equal(entry({ kind: "exam", name: "Mathe", subject: "x".repeat(80), date: "2027-02-12" }).subject.length, 60);
+});
