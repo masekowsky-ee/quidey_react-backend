@@ -143,3 +143,12 @@ test("insertSubject (also the Untis sync's) makes subject and collection togethe
     await assert.rejects(insertSubject(db, { userId: ben.id, name: "deutsch" }), { code: "23505" });
     assert.equal((await db.query("SELECT count(*)::int AS n FROM collections WHERE user_id = $1", [ben.id])).rows[0].n, 1, "no collection without its subject");
 });
+
+test("a new subject takes over my plain collection of its name instead of making a second", { skip: NO_DB }, async () => {
+    const { insertSubject } = await import("../../utils/subjects.js");
+    const plain = (await db.query(
+        "INSERT INTO collections (user_id, name, emoji, description) VALUES ($1, 'physik', '🧪', 'Versuche') RETURNING id", [ben.id])).rows[0];
+    const subject = await insertSubject(db, { userId: ben.id, name: "Physik", color: "blue" });
+    const rows = (await db.query("SELECT id, name, emoji, color, description, subject_id FROM collections WHERE user_id = $1 AND lower(name) = 'physik'", [ben.id])).rows;
+    assert.deepEqual(rows, [{ id: plain.id, name: "Physik", emoji: "🧪", color: "blue", description: "Versuche", subject_id: subject.id }]);
+});
