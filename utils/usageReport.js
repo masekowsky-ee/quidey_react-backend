@@ -12,6 +12,8 @@ const ZONE = "Europe/Berlin";
 const DAY_MS = 86400e3;
 const MAX_DAYS = 366 * 5;
 const HEATMAP_METRICS = ["active", "task_done", "focus_start"];
+// the goal: students planning on 4 or more of the last 7 days
+const GOAL_PLANNERS = 50;
 const round1 = (n) => Math.round(n * 10) / 10;
 
 const parseDay = (s) => {
@@ -158,6 +160,10 @@ async function usageReport(db, p) {
     }
 
     const c = consent.rows[0];
+    // only users who consented are in active_days; not filtered by platform / language / plan
+    const { rows: [{ n: planners4of7 }] } = await db.query(
+        `SELECT count(*)::int AS n FROM (SELECT user_id FROM active_days
+            WHERE day BETWEEN $1::date - 6 AND $1::date GROUP BY user_id HAVING count(*) >= 4) t`, [today]);
     return {
         range: { from: p.from, to: p.to },
         summary: {
@@ -165,6 +171,7 @@ async function usageReport(db, p) {
             avgActivePerDay: round1(totalActive / days),
             busiestDay: busiest,
             activeThisWeek: now.rows[0].week,
+            planners4of7, goal: GOAL_PLANNERS,
             focusHours: round1(focusSecondsTotal / 3600),
             consent: { granted: c.granted, denied: c.denied, notAsked: c.not_asked },
         },

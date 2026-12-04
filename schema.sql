@@ -1012,6 +1012,7 @@ CREATE TABLE public.users (
     banner text,
     avatar_emoji text,
     show_stats boolean DEFAULT true NOT NULL,
+    show_in_rankings boolean DEFAULT true NOT NULL,
     level integer DEFAULT 1 NOT NULL,
     avatar_frame text,
     profile_title text,
@@ -2605,6 +2606,13 @@ CREATE TABLE IF NOT EXISTS public.usage_seen (
 );
 CREATE INDEX IF NOT EXISTS usage_seen_user_idx ON public.usage_seen USING btree (user_id);
 
+-- days a consenting user was active (local day), swept after 8 days
+CREATE TABLE IF NOT EXISTS public.active_days (
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    day date NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
+
 -- distinct people per day and week (across all hours), also totals only
 CREATE TABLE IF NOT EXISTS public.usage_people (
   scope    text        NOT NULL CHECK (scope IN ('day', 'week')),
@@ -2787,3 +2795,88 @@ CREATE TABLE IF NOT EXISTS public.idempotency_keys (
     CONSTRAINT idempotency_keys_pkey PRIMARY KEY (user_id, key)
 );
 CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx ON public.idempotency_keys (created_at);
+
+-- 058: school or university mode of the study section (see migrations/058_study_mode.sql)
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS study_mode text NOT NULL DEFAULT 'school';
+ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_study_mode_check;
+ALTER TABLE public.users ADD CONSTRAINT users_study_mode_check CHECK (study_mode IN ('school', 'university'));
+
+-- 059: exam periods (see migrations/059_exam_periods.sql)
+CREATE TABLE IF NOT EXISTS public.exam_periods (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    starts_on date NOT NULL,
+    ends_on date NOT NULL,
+    created_at timestamp with time zone DEFAULT now(),
+    CONSTRAINT exam_periods_dates_check CHECK (ends_on >= starts_on)
+);
+CREATE INDEX IF NOT EXISTS exam_periods_user ON public.exam_periods (user_id);
+ALTER TABLE public.goals ADD COLUMN IF NOT EXISTS exam_period_id integer REFERENCES public.exam_periods(id) ON DELETE SET NULL;
+
+-- 060: exam_plan quota kind (see migrations/060_exam_plan_quota.sql)
+ALTER TABLE public.daily_quota DROP CONSTRAINT IF EXISTS daily_quota_kind_check;
+ALTER TABLE public.daily_quota ADD CONSTRAINT daily_quota_kind_check CHECK ((kind = ANY (ARRAY['scan'::text, 'ai_line'::text, 'assistant'::text, 'exam_plan'::text])));
+
+-- 061: one collection per subject (see migrations/061_subject_collections.sql)
+ALTER TABLE public.collections ADD COLUMN IF NOT EXISTS subject_id integer REFERENCES public.subjects(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS collections_subject ON public.collections (subject_id) WHERE subject_id IS NOT NULL;
+
+-- 063: semesters and credits (see migrations/063_semesters.sql)
+CREATE TABLE IF NOT EXISTS public.semesters (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    starts_on date,
+    ends_on date,
+    archived boolean NOT NULL DEFAULT false,
+    created_at timestamp with time zone DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS semesters_user ON public.semesters (user_id);
+ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS semester_id integer REFERENCES public.semesters(id) ON DELETE SET NULL;
+ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS credits numeric(5,1);
+ALTER TABLE public.subjects DROP CONSTRAINT IF EXISTS subjects_credits_check;
+ALTER TABLE public.subjects ADD CONSTRAINT subjects_credits_check CHECK (credits IS NULL OR (credits >= 0 AND credits <= 60));
+
+-- 064: the course timetable from an iCal link (see migrations/064_ical_feeds.sql)
+CREATE TABLE IF NOT EXISTS public.ical_feeds (
+    user_id integer NOT NULL PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
+    url text NOT NULL,
+    last_synced_at timestamp with time zone,
+    last_error text
+);
+
+CREATE TABLE IF NOT EXISTS public.ical_lessons (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    uid text NOT NULL,
+    starts_at timestamp with time zone NOT NULL,
+    ends_at timestamp with time zone NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    location text DEFAULT ''::text NOT NULL,
+    CONSTRAINT ical_lessons_unique UNIQUE (user_id, uid, starts_at),
+    CONSTRAINT ical_lessons_times_check CHECK (ends_at > starts_at)
+);
+
+-- 066: grades without a goal, written / oral weighting (see migrations/066_grades.sql)
+CREATE TABLE IF NOT EXISTS public.grades (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    subject_id integer NOT NULL REFERENCES public.subjects(id) ON DELETE CASCADE,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+    kind text NOT NULL,
+    grade numeric(4,2) NOT NULL,
+    day date NOT NULL,
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT grades_kind_check CHECK (kind IN ('written', 'oral')),
+    CONSTRAINT grades_grade_check CHECK (grade >= 0 AND grade <= 15)
+);
+CREATE INDEX IF NOT EXISTS grades_user_subject ON public.grades (user_id, subject_id);
+
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS grade_written_weight smallint NOT NULL DEFAULT 50;
+ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_grade_written_weight_check;
+ALTER TABLE public.users ADD CONSTRAINT users_grade_written_weight_check CHECK (grade_written_weight BETWEEN 0 AND 100);
+
+ALTER TABLE public.subjects ADD COLUMN IF NOT EXISTS written_weight smallint;
+ALTER TABLE public.subjects DROP CONSTRAINT IF EXISTS subjects_written_weight_check;
+ALTER TABLE public.subjects ADD CONSTRAINT subjects_written_weight_check CHECK (written_weight IS NULL OR written_weight BETWEEN 0 AND 100);

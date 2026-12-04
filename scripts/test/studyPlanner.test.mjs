@@ -751,3 +751,28 @@ test('feasibility: goals due the same day lose sessions from the largest first, 
     assert.deepEqual(shortfall, { 1: 0, 2: 180, 3: 180 });
     assert.equal(sessions.filter((s) => s.goalId === 1).length, 1);
 });
+
+// ---------- replanning missed days ----------
+
+test('missed days: the parts roll over to the days left before the exam, in order, nothing lost', () => {
+    const parts = [
+        { id: 'p1', position: 1, role: 'part', remaining: 90 },
+        { id: 'p2', position: 2, role: 'part', remaining: 90 },
+        { id: 'p3', position: 3, role: 'part', remaining: 90 },
+    ];
+    // planned on Monday; Monday and Tuesday were missed (missed sessions are not `kept`, their minutes
+    // stay in `remaining`), so on Wednesday the same parts are planned again
+    const later = plan(input({ today: '2026-11-11', goals: [goal({ parts })] }));
+    assert.deepEqual(later.shortfall, { g1: 0 });
+    assert.equal(later.sessions.reduce((sum, s) => sum + s.minutes, 0), 270);
+    assert.ok(later.sessions.every((s) => s.date >= '2026-11-11' && s.date < '2026-11-15'), dates(later.sessions).join());
+    assert.deepEqual([...new Set(later.sessions.map((s) => s.partId))], ['p1', 'p2', 'p3']);
+});
+
+test('missed days: when the days left are too few, the shortfall says how much does not fit', () => {
+    const parts = [{ id: 'p1', position: 1, role: 'part', remaining: 600 }];
+    // Friday and Saturday left, 180 a day
+    const later = plan(input({ today: '2026-11-13', goals: [goal({ parts })] }));
+    assert.equal(later.sessions.reduce((sum, s) => sum + s.minutes, 0), 360);
+    assert.deepEqual(later.shortfall, { g1: 240 });
+});

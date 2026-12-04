@@ -13,6 +13,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 dotenv.config({ path: join(ROOT, ".env"), quiet: true });
 const require = createRequire(import.meta.url);
 const { countUsage, planOf, isMetric, cleanupUsage, startUsageCleanup, withdrawUsage, forgetUsageAccount, localParts, cleanPlatform } = require("../../utils/usage.js");
+const { usageReport } = require("../../utils/usageReport.js");
 
 const DB = `quidey_test_usage_${process.pid}`;
 const conn = (database) => ({
@@ -55,7 +56,7 @@ after(async () => {
     await admin.end();
 });
 beforeEach(async () => {
-    await sql("TRUNCATE usage_hourly, usage_seen, usage_people");
+    await sql("TRUNCATE usage_hourly, usage_seen, usage_people, active_days");
 });
 
 describe("usage counting core", () => {
@@ -218,5 +219,40 @@ describe("usage counting core", () => {
         await withdrawUsage(pool, u);
         assert.equal((await sql("SELECT * FROM usage_seen WHERE user_id = $1", [u])).length, 0);
         assert.ok((await sql("SELECT * FROM usage_seen WHERE user_id = $1", [o])).length > 0);
+        assert.equal((await sql("SELECT * FROM active_days WHERE user_id = $1", [u])).length, 0);
+        assert.equal((await sql("SELECT * FROM active_days WHERE user_id = $1", [o])).length, 1);
+    });
+});
+
+describe("active days and planners4of7", () => {
+    const DAY = 86400e3;
+    test("only consenting users get a day row, once per local day", async () => {
+        const yes = await user(), no = await user({ consent: "denied" });
+        for (const u of [yes, no]) {
+            await countUsage(pool, u, "task_done", { at: T0 });
+            await countUsage(pool, u, "task_done", { at: hours(T0, 1) });
+        }
+        const rows = await sql("SELECT user_id, day::text FROM active_days");
+        assert.deepEqual(rows, [{ user_id: yes, day: "2026-11-10" }]);
+    });
+
+    test("report counts users with 4 or more of the last 7 days, and carries the goal", async () => {
+        const now = new Date();
+        const [four, three, old] = [await user(), await user(), await user()];
+        const give = (u, ago) => sql("INSERT INTO active_days (user_id, day) VALUES ($1, (now() AT TIME ZONE 'Europe/Berlin')::date - $2::int)", [u, ago]);
+        for (const ago of [0, 2, 4, 6]) await give(four, ago);
+        for (const ago of [0, 1, 2]) await give(three, ago);
+        for (const ago of [6, 7, 8, 9]) await give(old, ago); // only 1 inside the window
+        const p = { from: new Date(now - DAY).toISOString().slice(0, 10), to: now.toISOString().slice(0, 10) };
+        const { summary } = await usageReport(pool, p);
+        assert.equal(summary.planners4of7, 1);
+        assert.equal(summary.goal, 50);
+    });
+
+    test("cleanup sweeps day rows older than 8 days", async () => {
+        const u = await user();
+        await sql("INSERT INTO active_days (user_id, day) VALUES ($1, '2026-10-01'), ($1, '2026-11-01'), ($1, '2026-11-09')", [u]);
+        await cleanupUsage(pool, new Date("2026-11-10T12:00:00Z"));
+        assert.deepEqual((await sql("SELECT day::text FROM active_days")).map((r) => r.day), ["2026-11-09"]);
     });
 });

@@ -1,4 +1,4 @@
-// The Max assistant (POST /api/ai/assistant in ai.js): a chat about the planner, answered by Claude
+// The assistant (Pro and testers; POST /api/ai/assistant in ai.js): a chat about the planner, answered by Claude
 // (Haiku) in a short tool loop on the server.
 //
 // runAssistant({ db, userId, messages, language, now }) → { message, actions, usage: { inputTokens, outputTokens } }

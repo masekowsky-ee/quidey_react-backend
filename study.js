@@ -10,8 +10,10 @@ const {
 } = require('./utils/studyEstimate');
 const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
-const { SCALES, toPoints, fromPoints, average } = require('./utils/grades');
-const { refuseOverLimit } = require('./utils/limits');
+const { STUDY_MODES } = require('./utils/studyMode');
+const { insertSubject } = require('./utils/subjects');
+const { SCALES, toPoints, fromPoints, loadGradePoints, subjectGrade } = require('./utils/grades');
+const { refuseOverLimit, limitReached } = require('./utils/limits');
 const {
     getClock, loadSessions, loadGoals, goalView, goalProgress, loadPlanInput, statusOf, inputHash, ACTIVE_GOAL_SQL, isEnded,
 } = require('./utils/studyLoad');
@@ -29,6 +31,9 @@ const KINDS = ['exam', 'assignment', 'presentation', 'other'];
 const MODES = ['slots', 'days', 'none'];
 const EVENT_MINUTES = 60;
 const STATUSES = ['active', 'done', 'archived'];
+const GRADE_KINDS = ['written', 'oral'];
+// the written share of a subject's grade in percent
+const cleanWeight = (value) => (Number.isInteger(value) && value >= 0 && value <= 100 ? value : null);
 const MAX_PARTS = 40;
 const ESTIMATE_SOURCES = ['history', 'pages', 'ai', 'default', 'manual'];
 
@@ -194,6 +199,16 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return (await db.query('SELECT * FROM subjects WHERE id = $1 AND user_id = $2', [id, userId])).rows[0] || null;
     }
 
+    const ownedSemester = async (db, userId, id) => (await db.query('SELECT 1 FROM semesters WHERE id = $1 AND user_id = $2', [id, userId])).rowCount > 0;
+
+    // the user's exam period: its start day, or null when it is not theirs
+    async function periodStart(db, userId, id) {
+        if (id == null) return null;
+        return (await db.query(
+            `SELECT to_char(starts_on, 'YYYY-MM-DD') AS starts_on FROM exam_periods WHERE id = $1 AND user_id = $2`, [id, userId]
+        )).rows[0]?.starts_on ?? null;
+    }
+
     // the account's grade scale, and a goal as the app gets it: its grade in that scale
     const scaleOf = async (userId) => (await pool.query('SELECT grade_scale FROM users WHERE id = $1', [userId])).rows[0]?.grade_scale ?? 'points';
     const withGrade = (view, scale) => {
@@ -211,6 +226,10 @@ module.exports = ({ pool, realtime, loadTask }) => {
         // made by the Untis sync: can be folded away (archived), not deleted
         fromUntis: Boolean(row.untis_name),
         untisName: row.untis_name ?? null,
+        semesterId: row.semester_id ?? null,
+        credits: row.credits == null ? null : Number(row.credits),
+        // its own written share in percent, null = the account's
+        writtenWeight: row.written_weight ?? null,
     });
 
     // Runs fn(client) in one transaction. fn may throw a Rollback to undo everything and return its value.
@@ -262,22 +281,26 @@ module.exports = ({ pool, realtime, loadTask }) => {
         const clock = await getClock(pool, userId);
         // sorted by due; a goal whose day is over has ended (ruling 29)
         const goals = (await loadGoals(pool, userId)).filter((g) => g.goal.status === 'active' && !isEnded(g.goal, clock.today));
-        // grades: one mean of the exams' points and one of all other work's, shown in the account's scale
-        const scale = await scaleOf(userId);
-        const graded = (await pool.query(
-            "SELECT subject_id, (kind = 'exam') AS exam, grade::float8 AS grade FROM goals WHERE user_id = $1 AND status = 'done' AND grade IS NOT NULL", [userId]
-        )).rows;
-        const averageOf = (subjectId, exam) => {
-            const points = graded.filter((g) => g.subject_id === subjectId && g.exam === exam).map((g) => g.grade);
-            const mean = average(points);
-            return { avg: mean == null ? null : fromPoints(mean, scale), n: points.length };
-        };
+        // grades: the written mean (exams + written grades), the oral mean (all other work + oral grades) and
+        // the subject's grade, those two by its written share; shown in the account's scale. (exam / other
+        // keep their old names for older apps.)
+        const { grade_scale: scale, grade_written_weight: accountWeight } = (await pool.query(
+            'SELECT grade_scale, grade_written_weight FROM users WHERE id = $1', [userId]
+        )).rows[0];
+        const points = await loadGradePoints(pool, userId);
+        const inScale = (value) => (value == null ? null : fromPoints(value, scale));
         res.json(subjects.map((s) => {
             const next = goals.find((g) => g.goal.subjectId === s.id);
+            const share = s.written_weight ?? accountWeight;
+            const grade = subjectGrade(points.get(s.id), share);
             return { ...subjectView(s, next ? {
                 id: next.goal.id, name: next.goal.name, kind: next.goal.kind, due: next.goal.due, shape: next.goal.shape, planMode: next.goal.planMode,
                 ...goalProgress(next, clock),
-            } : null), lastActivityAt: s.activity_at ?? s.created_at, exam: averageOf(s.id, true), other: averageOf(s.id, false) };
+            } : null), lastActivityAt: s.activity_at ?? s.created_at,
+            exam: { avg: inScale(grade.written), n: grade.writtenCount },
+            other: { avg: inScale(grade.oral), n: grade.oralCount },
+            final: { avg: inScale(grade.final) },
+            writtenShare: share };
         }));
     });
 
@@ -302,12 +325,28 @@ module.exports = ({ pool, realtime, loadTask }) => {
             if (typeof body.archived !== 'boolean') return { field: 'archived' };
             out.archived = body.archived;
         }
+        if (body.semesterId !== undefined) {
+            const semesterId = body.semesterId === null ? null : idParam(body.semesterId);
+            if (semesterId === null && body.semesterId !== null) return { field: 'semesterId' };
+            out.semester_id = semesterId;
+        }
+        if (body.credits !== undefined) {
+            const ok = body.credits === null || (typeof body.credits === 'number' && body.credits >= 0 && body.credits <= 60);
+            if (!ok) return { field: 'credits' };
+            out.credits = body.credits === null ? null : Math.round(body.credits * 10) / 10;
+        }
+        if (body.writtenWeight !== undefined) {
+            const weight = body.writtenWeight === null ? null : cleanWeight(body.writtenWeight);
+            if (weight === null && body.writtenWeight !== null) return { field: 'writtenWeight' };
+            out.written_weight = weight;
+        }
         return { values: out };
     }
 
     router.post('/subjects', async (req, res) => {
         const { field, values } = cleanSubject(req.body || {}, false);
         if (field) return invalid(res, field);
+        if (values.semester_id && !(await ownedSemester(pool, req.user.userId, values.semester_id))) return notFound(res);
         if (await refuseOverLimit(pool, res, req.account, 'subjects')) return;
         let color = values.color ?? null;
         if (values.color === undefined) {
@@ -315,10 +354,10 @@ module.exports = ({ pool, realtime, loadTask }) => {
             color = COLORS.find((c) => !used.has(c)) ?? COLORS[0];
         }
         try {
-            const row = (await pool.query(
-                'INSERT INTO subjects (user_id, name, emoji, color) VALUES ($1, $2, $3, $4) RETURNING *',
-                [req.user.userId, values.name, values.emoji ?? null, color]
-            )).rows[0];
+            const row = await insertSubject(pool, {
+                userId: req.user.userId, name: values.name, emoji: values.emoji ?? null, color,
+                semesterId: values.semester_id ?? null, credits: values.credits ?? null,
+            });
             res.status(201).json(subjectView(row));
         } catch (err) {
             if (err.code === '23505') return fail(res, 400, 'subject_exists', 'A subject with this name exists');
@@ -334,6 +373,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (field) return invalid(res, field);
         const keys = Object.keys(values);
         if (keys.length === 0) return invalid(res, 'body');
+        if (values.semester_id && !(await ownedSemester(pool, userId, values.semester_id))) return notFound(res);
         const recolour = values.color !== undefined;
         let row;
         try {
@@ -342,6 +382,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
                     `UPDATE subjects SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(', ')} WHERE id = $1 AND user_id = $2 RETURNING *`,
                     [id, userId, ...keys.map((k) => values[k])]
                 )).rows[0];
+                // its collection keeps the subject's name, emoji and colour
+                const shared = keys.filter((k) => ['name', 'emoji', 'color'].includes(k));
+                if (shared.length) {
+                    await client.query(
+                        `UPDATE collections SET ${shared.map((k, i) => `${k} = $${i + 3}`).join(', ')}, updated_at = now() WHERE subject_id = $1 AND user_id = $2`,
+                        [id, userId, ...shared.map((k) => values[k])]
+                    );
+                }
                 if (recolour) {
                     // its planned sessions take the new colour (ruling 29); goals before tasks, like POST /replan
                     await client.query('SELECT id FROM goals WHERE subject_id = $1 AND user_id = $2 ORDER BY id FOR UPDATE', [id, userId]);
@@ -427,25 +475,36 @@ module.exports = ({ pool, realtime, loadTask }) => {
         return out;
     }
 
-    router.post('/goals', async (req, res) => {
-        const userId = req.user.userId;
-        const body = req.body || {};
+    // A new goal from a request body, checked (the free plan's limits too): { goal } to hand to
+    // insertGoal, or { status, body } to answer with. POST /goals and the AI's "Plan an exam" (ai.js).
+    async function prepareGoal(userId, account, body) {
+        const refuse = (status, code, error) => ({ status, body: { error, code } });
+        const bad = (field) => refuse(400, 'invalid_input', `Invalid ${field}`);
         const name = cleanName(body.name, 200);
-        if (!name) return invalid(res, 'name');
-        if (!KINDS.includes(body.kind)) return invalid(res, 'kind');
-        if (!MODES.includes(body.planMode)) return invalid(res, 'planMode');
-        const due = cleanDate(body.due);
-        if (!due) return invalid(res, 'due');
+        if (!name) return bad('name');
+        if (!KINDS.includes(body.kind)) return bad('kind');
+        if (!MODES.includes(body.planMode)) return bad('planMode');
+        // an exam period stands in for the date: the plan works back from its first day
+        let periodId = null;
+        let periodDue = null;
+        if (body.examPeriodId !== undefined && body.examPeriodId !== null) {
+            periodId = idParam(body.examPeriodId);
+            periodDue = await periodStart(pool, userId, periodId);
+            if (!periodDue) return refuse(404, 'not_found', 'Not found');
+        }
+        const due = body.due === undefined || body.due === null ? periodDue : cleanDate(body.due);
+        if (!due) return bad('due');
         let dueTime = null;
         if (body.dueTime !== undefined && body.dueTime !== null) {
-            if (typeof body.dueTime !== 'string' || !TIME.test(body.dueTime)) return invalid(res, 'dueTime');
+            if (typeof body.dueTime !== 'string' || !TIME.test(body.dueTime)) return bad('dueTime');
             dueTime = body.dueTime;
         }
         let shape = body.shape === undefined ? null : cleanShape(body.shape);
-        if (shape === undefined) return invalid(res, 'shape');
+        if (shape === undefined) return bad('shape');
         const subjectId = idParam(body.subjectId);
-        if (!(await ownedSubject(pool, userId, subjectId))) return notFound(res);
-        if (await refuseOverLimit(pool, res, req.account, 'goals', { subjectId })) return;
+        if (!(await ownedSubject(pool, userId, subjectId))) return refuse(404, 'not_found', 'Not found');
+        const reached = await limitReached(pool, account, 'goals', { subjectId });
+        if (reached) return { status: 403, body: { error: `The free plan has room for ${reached.max} goals`, code: 'LIMIT_REACHED', ...reached } };
         if (body.shape === undefined) {
             const used = new Set((await pool.query(
                 "SELECT shape FROM goals WHERE subject_id = $1 AND user_id = $2 AND status = 'active'", [subjectId, userId]
@@ -453,19 +512,19 @@ module.exports = ({ pool, realtime, loadTask }) => {
             shape = SHAPES.find((s) => !used.has(s)) ?? SHAPES[0];
         }
         const window = cleanWindow(body.studyFrom ?? null, body.studyTo ?? null);
-        if (!window) return invalid(res, 'studyFrom');
-        if (!Array.isArray(body.parts)) return invalid(res, 'parts');
+        if (!window) return bad('studyFrom');
+        if (!Array.isArray(body.parts)) return bad('parts');
         const dateOnly = body.planMode === 'none';
         if (dateOnly ? body.parts.length > 0 : body.parts.length === 0) {
-            return fail(res, 400, dateOnly ? 'invalid_input' : 'no_parts', dateOnly ? 'A goal that is only a date has no parts' : 'A goal needs at least one part');
+            return dateOnly ? refuse(400, 'invalid_input', 'A goal that is only a date has no parts') : refuse(400, 'no_parts', 'A goal needs at least one part');
         }
         const parts = cleanParts(body.parts);
-        if (!parts) return invalid(res, 'parts');
+        if (!parts) return bad('parts');
         const exam = body.kind === 'exam';
-        if (parts.length + (exam ? 1 : 0) > MAX_PARTS) return invalid(res, 'parts');
+        if (parts.length + (exam ? 1 : 0) > MAX_PARTS) return bad('parts');
         const clock = await getClock(pool, userId);
-        if (due < clock.today) return fail(res, 400, 'due_in_past', 'The due date is in the past');
-        if (window.to && window.to < clock.today) return invalid(res, 'studyTo');
+        if (due < clock.today) return refuse(400, 'due_in_past', 'The due date is in the past');
+        if (window.to && window.to < clock.today) return bad('studyTo');
 
         if (exam && !dateOnly) {
             const lang = (await pool.query('SELECT language FROM users WHERE id = $1', [userId])).rows[0].language;
@@ -473,16 +532,22 @@ module.exports = ({ pool, realtime, loadTask }) => {
                 name: lang === 'en' ? 'Review' : 'Wiederholung', estimate: reviewMinutes(parts.map((p) => p.estimate)), source: 'default', role: 'review',
             });
         }
+        return { goal: { subjectId, kind: body.kind, name, due, dueTime, planMode: body.planMode, shape, window, periodId, parts } };
+    }
+
+    // Writes a goal from prepareGoal with its parts (and, for "only a date", its calendar event): its id.
+    async function insertGoal(userId, goal) {
+        const { subjectId, name, due, dueTime, window, parts } = goal;
         const client = await pool.connect();
         let goalId;
         try {
             await client.query('BEGIN');
             goalId = (await client.query(
-                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-                [userId, subjectId, body.kind, name, due, dueTime, body.planMode, shape, window.from, window.to]
+                `INSERT INTO goals (user_id, subject_id, kind, name, due, due_time, plan_mode, shape, study_from, study_to, exam_period_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+                [userId, subjectId, goal.kind, name, due, dueTime, goal.planMode, goal.shape, window.from, window.to, goal.periodId]
             )).rows[0].id;
-            if (dateOnly) {
+            if (goal.planMode === 'none') {
                 // the date goes into the calendar as an event of its own, kept in step by PATCH
                 const color = (await client.query('SELECT color FROM subjects WHERE id = $1', [subjectId])).rows[0]?.color ?? null;
                 const eventId = (await client.query(
@@ -506,6 +571,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
         } finally {
             client.release();
         }
+        return goalId;
+    }
+
+    router.post('/goals', async (req, res) => {
+        const userId = req.user.userId;
+        const prepared = await prepareGoal(userId, req.account, req.body || {});
+        if (!prepared.goal) return res.status(prepared.status).json(prepared.body);
+        const goalId = await insertGoal(userId, prepared.goal);
         res.status(201).json(await goalDetail(userId, goalId));
     });
 
@@ -519,7 +592,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
             FROM goals WHERE id = $1 AND user_id = $2`, [id, userId]
         )).rows[0];
         if (!current) return notFound(res);
-        const body = req.body || {};
+        let body = req.body || {};
         const sets = [];
         const params = [id, userId];
         const set = (column, value) => { params.push(value); sets.push(`${column} = $${params.length}`); };
@@ -560,6 +633,18 @@ module.exports = ({ pool, realtime, loadTask }) => {
             if (body.status === 'active' && current.status !== 'active' && await refuseOverLimit(pool, res, req.account, 'goals', { subjectId: current.subject_id })) return;
             set('status', body.status);
         }
+        let periodDue = null;
+        if (body.examPeriodId !== undefined) {
+            if (body.examPeriodId === null) set('exam_period_id', null);
+            else {
+                const periodId = idParam(body.examPeriodId);
+                periodDue = await periodStart(pool, userId, periodId);
+                if (!periodDue) return notFound(res);
+                set('exam_period_id', periodId);
+            }
+        }
+        // a new period moves the date to its start unless the request names a date
+        if (body.due === undefined && periodDue) body = { ...body, due: periodDue };
         if (body.due !== undefined) {
             const due = cleanDate(body.due);
             if (!due) return invalid(res, 'due');
@@ -817,6 +902,94 @@ module.exports = ({ pool, realtime, loadTask }) => {
         res.json((await goalDetail(userId, goalId)).parts);
     });
 
+    // ---------- grades without a goal (oral grades, quizzes, homework checks) ----------
+    // { id, subjectId, name, kind: written | oral, grade (account's scale), day }
+    const gradeView = (row, scale) => ({
+        id: row.id, subjectId: row.subject_id, name: row.name, kind: row.kind, grade: fromPoints(Number(row.grade), scale), day: row.day,
+    });
+    const GRADE_COLUMNS = `id, subject_id, name, kind, grade, to_char(day, 'YYYY-MM-DD') AS day`;
+
+    // body -> { values } in points, or { field } that is wrong; partial: only the fields sent
+    async function cleanGrade(userId, body, partial) {
+        const out = {};
+        if (!partial || body.subjectId !== undefined) {
+            const subjectId = idParam(body.subjectId);
+            if (!(await ownedSubject(pool, userId, subjectId))) return { missing: true };
+            out.subject_id = subjectId;
+        }
+        if (!partial || body.name !== undefined) {
+            const name = cleanName(body.name, 100);
+            if (!name) return { field: 'name' };
+            out.name = name;
+        }
+        if (!partial || body.kind !== undefined) {
+            if (!GRADE_KINDS.includes(body.kind)) return { field: 'kind' };
+            out.kind = body.kind;
+        }
+        if (!partial || body.grade !== undefined) {
+            const points = toPoints(body.grade, await scaleOf(userId));
+            if (points == null) return { field: 'grade' };
+            out.grade = points;
+        }
+        if (!partial || body.day !== undefined) {
+            const day = cleanDate(body.day);
+            if (!day) return { field: 'day' };
+            out.day = day;
+        }
+        return { values: out };
+    }
+
+    router.get('/grades', async (req, res) => {
+        const userId = req.user.userId;
+        let subjectId = null;
+        if (req.query.subject !== undefined) {
+            subjectId = idParam(req.query.subject);
+            if (subjectId == null) return invalid(res, 'subject');
+        }
+        const rows = (await pool.query(
+            `SELECT ${GRADE_COLUMNS} FROM grades WHERE user_id = $1 AND ($2::int IS NULL OR subject_id = $2) ORDER BY day DESC, id DESC`,
+            [userId, subjectId]
+        )).rows;
+        const scale = await scaleOf(userId);
+        res.json(rows.map((r) => gradeView(r, scale)));
+    });
+
+    router.post('/grades', async (req, res) => {
+        const userId = req.user.userId;
+        const { field, missing, values } = await cleanGrade(userId, req.body || {}, false);
+        if (missing) return notFound(res);
+        if (field) return invalid(res, field);
+        const row = (await pool.query(
+            `INSERT INTO grades (user_id, subject_id, name, kind, grade, day) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${GRADE_COLUMNS}`,
+            [userId, values.subject_id, values.name, values.kind, values.grade, values.day]
+        )).rows[0];
+        res.status(201).json(gradeView(row, await scaleOf(userId)));
+    });
+
+    router.patch('/grades/:id', async (req, res) => {
+        const userId = req.user.userId;
+        const id = idParam(req.params.id);
+        if (id == null) return notFound(res);
+        const { field, missing, values } = await cleanGrade(userId, req.body || {}, true);
+        if (missing) return notFound(res);
+        if (field) return invalid(res, field);
+        const keys = Object.keys(values);
+        if (keys.length === 0) return invalid(res, 'body');
+        const row = (await pool.query(
+            `UPDATE grades SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(', ')} WHERE id = $1 AND user_id = $2 RETURNING ${GRADE_COLUMNS}`,
+            [id, userId, ...keys.map((k) => values[k])]
+        )).rows[0];
+        if (!row) return notFound(res);
+        res.json(gradeView(row, await scaleOf(userId)));
+    });
+
+    router.delete('/grades/:id', async (req, res) => {
+        const id = idParam(req.params.id);
+        const { rowCount } = id == null ? { rowCount: 0 } : await pool.query('DELETE FROM grades WHERE id = $1 AND user_id = $2', [id, req.user.userId]);
+        if (!rowCount) return notFound(res);
+        res.json({ ok: true });
+    });
+
     // ---------- settings ----------
     async function settingsView(userId, account) {
         const clock = await getClock(pool, userId);
@@ -825,12 +998,15 @@ module.exports = ({ pool, realtime, loadTask }) => {
             FROM study_windows WHERE user_id = $1 ORDER BY weekday, start_time, id`,
             [userId]
         )).rows;
+        const user = (await pool.query('SELECT grade_scale, grade_written_weight, study_mode FROM users WHERE id = $1', [userId])).rows[0];
         return {
             windows: windows.map((w) => ({ weekday: w.weekday, start: w.start, end: w.end })),
             sessionMinutes: clock.sessionMinutes,
             dailyMaxMinutes: clock.dailyMaxMinutes,
             aiAuto: clock.aiAuto,
-            gradeScale: (await pool.query('SELECT grade_scale FROM users WHERE id = $1', [userId])).rows[0].grade_scale,
+            gradeScale: user.grade_scale,
+            gradeWrittenWeight: user.grade_written_weight,
+            studyMode: user.study_mode,
             aiAvailable: makeAiClient() !== null && hasAiAccess(account),
         };
     }
@@ -871,6 +1047,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (body.gradeScale !== undefined) {
             if (!SCALES.includes(body.gradeScale)) return invalid(res, 'gradeScale');
             set('grade_scale', body.gradeScale);
+        }
+        if (body.gradeWrittenWeight !== undefined) {
+            if (cleanWeight(body.gradeWrittenWeight) === null) return invalid(res, 'gradeWrittenWeight');
+            set('grade_written_weight', body.gradeWrittenWeight);
+        }
+        if (body.studyMode !== undefined) {
+            if (!STUDY_MODES.includes(body.studyMode)) return invalid(res, 'studyMode');
+            set('study_mode', body.studyMode);
         }
         const client = await pool.connect();
         try {
@@ -929,8 +1113,67 @@ module.exports = ({ pool, realtime, loadTask }) => {
         }
     });
 
-    // All or nothing: the plan is computed again inside the transaction; when it is not the one
-    // the preview showed (inputHash), nothing changes and the fresh preview comes back with 409.
+    // Writes the plan, all or nothing: computed again inside the transaction. With a hash (POST /replan:
+    // the preview's inputHash) nothing changes when the plan is not that one: { stale: fresh preview };
+    // without one (a goal just made by the AI) the plan as it is now. → { ok } | { stale } | { badMoves }.
+    // Throws PlanInputError when the planner refuses its input.
+    async function applyPlan(userId, { hash = null, moves = [] } = {}) {
+        const outcome = await inTransaction(async (client) => {
+            // two applies (or an apply and a goal edit) take turns; the sessions can't change under us
+            await client.query(`SELECT id FROM goals WHERE user_id = $1 AND ${ACTIVE_GOAL_SQL} ORDER BY id FOR UPDATE OF goals`, [userId]);
+            await client.query(
+                `SELECT tasks.id FROM tasks
+                JOIN goal_parts ON goal_parts.id = tasks.goal_part_id
+                JOIN goals ON goals.id = goal_parts.goal_id
+                WHERE tasks.user_id = $1 AND goals.user_id = $1 AND ${ACTIVE_GOAL_SQL}
+                ORDER BY tasks.id FOR UPDATE OF tasks`,
+                [userId]
+            );
+            const current = await currentPlan(client, userId);
+            if (hash !== null && current.hash !== hash) throw new Rollback({ stale: current.preview });
+
+            const gone = current.sessions.filter((s) => s.status !== 'kept').map((s) => s.taskId);
+            if (gone.length) {
+                // a missed session with a note, group, collection or share is kept as a plain task, the
+                // rest goes (ruling 28; a replaceable one with an attachment is already 'kept')
+                await client.query(
+                    `UPDATE tasks SET goal_part_id = NULL, plan_pinned = false
+                    WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND ${ATTACHED}`,
+                    [gone, userId]
+                );
+                await client.query(`DELETE FROM tasks WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND NOT ${ATTACHED}`, [gone, userId]);
+            }
+            const colors = new Map((await client.query(
+                'SELECT id, color FROM subjects WHERE user_id = $1', [userId]
+            )).rows.map((r) => [r.id, r.color]));
+            const parts = new Map(current.goals.flatMap(({ goal, parts: list }) => list.map((p) => [p.id, { name: p.name, color: colors.get(goal.subjectId) ?? null }])));
+            // a session moved in the preview goes where it was put, pinned: the next replan leaves it there
+            if (moves.some((m) => m.key >= current.result.sessions.length)) throw new Rollback({ badMoves: true });
+            const moved = new Map(moves.map((m) => [m.key, m]));
+            const rows = current.result.sessions.map((s, key) => {
+                const m = moved.get(key);
+                return { ...s, ...parts.get(s.partId), ...(m ? { date: m.date, time: m.time, pinned: true } : { pinned: false }) };
+            });
+            if (rows.length) {
+                await client.query(
+                    `INSERT INTO tasks (kind, user_id, name, color, due, due_time, duration_minutes, goal_part_id, plan_pinned, reminders)
+                    SELECT 'task', $1, name, color, due, due_time, minutes, part_id, pinned, '{}'
+                    FROM unnest($2::text[], $3::text[], $4::date[], $5::time[], $6::int[], $7::int[], $8::boolean[])
+                        AS s(name, color, due, due_time, minutes, part_id, pinned)`,
+                    [userId, rows.map((r) => r.name), rows.map((r) => r.color), rows.map((r) => r.date),
+                        rows.map((r) => r.time), rows.map((r) => r.minutes), rows.map((r) => r.partId), rows.map((r) => r.pinned)]
+                );
+            }
+            // only the goals just planned (goals of an archived subject keep theirs)
+            await client.query('UPDATE goals SET freed_minutes = 0, behind_notified_minutes = 0 WHERE user_id = $1 AND id = ANY($2::int[])', [userId, current.goals.map((g) => g.goal.id)]);
+            return { ok: true };
+        });
+        if (outcome.ok) changed(userId);
+        return outcome;
+    }
+
+    // All or nothing; when the plan is not the one the preview showed (inputHash), nothing changes
+    // and the fresh preview comes back with 409.
     router.post('/replan', async (req, res) => {
         const userId = req.user.userId;
         const hash = req.body && req.body.inputHash;
@@ -939,62 +1182,12 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (!moves) return invalid(res, 'moves');
         let outcome;
         try {
-            outcome = await inTransaction(async (client) => {
-                // two applies (or an apply and a goal edit) take turns; the sessions can't change under us
-                await client.query(`SELECT id FROM goals WHERE user_id = $1 AND ${ACTIVE_GOAL_SQL} ORDER BY id FOR UPDATE OF goals`, [userId]);
-                await client.query(
-                    `SELECT tasks.id FROM tasks
-                    JOIN goal_parts ON goal_parts.id = tasks.goal_part_id
-                    JOIN goals ON goals.id = goal_parts.goal_id
-                    WHERE tasks.user_id = $1 AND goals.user_id = $1 AND ${ACTIVE_GOAL_SQL}
-                    ORDER BY tasks.id FOR UPDATE OF tasks`,
-                    [userId]
-                );
-                const current = await currentPlan(client, userId);
-                if (current.hash !== hash) throw new Rollback({ stale: current.preview });
-
-                const gone = current.sessions.filter((s) => s.status !== 'kept').map((s) => s.taskId);
-                if (gone.length) {
-                    // a missed session with a note, group, collection or share is kept as a plain task, the
-                    // rest goes (ruling 28; a replaceable one with an attachment is already 'kept')
-                    await client.query(
-                        `UPDATE tasks SET goal_part_id = NULL, plan_pinned = false
-                        WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND ${ATTACHED}`,
-                        [gone, userId]
-                    );
-                    await client.query(`DELETE FROM tasks WHERE id = ANY($1::int[]) AND user_id = $2 AND ${MY_SESSION} AND NOT ${ATTACHED}`, [gone, userId]);
-                }
-                const colors = new Map((await client.query(
-                    'SELECT id, color FROM subjects WHERE user_id = $1', [userId]
-                )).rows.map((r) => [r.id, r.color]));
-                const parts = new Map(current.goals.flatMap(({ goal, parts: list }) => list.map((p) => [p.id, { name: p.name, color: colors.get(goal.subjectId) ?? null }])));
-                // a session moved in the preview goes where it was put, pinned: the next replan leaves it there
-                if (moves.some((m) => m.key >= current.result.sessions.length)) throw new Rollback({ badMoves: true });
-                const moved = new Map(moves.map((m) => [m.key, m]));
-                const rows = current.result.sessions.map((s, key) => {
-                    const m = moved.get(key);
-                    return { ...s, ...parts.get(s.partId), ...(m ? { date: m.date, time: m.time, pinned: true } : { pinned: false }) };
-                });
-                if (rows.length) {
-                    await client.query(
-                        `INSERT INTO tasks (kind, user_id, name, color, due, due_time, duration_minutes, goal_part_id, plan_pinned, reminders)
-                        SELECT 'task', $1, name, color, due, due_time, minutes, part_id, pinned, '{}'
-                        FROM unnest($2::text[], $3::text[], $4::date[], $5::time[], $6::int[], $7::int[], $8::boolean[])
-                            AS s(name, color, due, due_time, minutes, part_id, pinned)`,
-                        [userId, rows.map((r) => r.name), rows.map((r) => r.color), rows.map((r) => r.date),
-                            rows.map((r) => r.time), rows.map((r) => r.minutes), rows.map((r) => r.partId), rows.map((r) => r.pinned)]
-                    );
-                }
-                // only the goals just planned (goals of an archived subject keep theirs)
-                await client.query('UPDATE goals SET freed_minutes = 0, behind_notified_minutes = 0 WHERE user_id = $1 AND id = ANY($2::int[])', [userId, current.goals.map((g) => g.goal.id)]);
-                return { ok: true };
-            });
+            outcome = await applyPlan(userId, { hash, moves });
         } catch (err) {
             return planInputFailed(res, err);
         }
         if (outcome.badMoves) return invalid(res, 'moves');
         if (outcome.stale) return res.status(409).json({ error: 'The plan has changed', code: 'plan_changed', preview: outcome.stale });
-        changed(userId);
         res.json({ ok: true });
     });
 
@@ -1110,7 +1303,17 @@ module.exports = ({ pool, realtime, loadTask }) => {
             'SELECT id, behind_notified_minutes FROM goals WHERE user_id = $1', [userId]
         )).rows.map((r) => [r.id, r.behind_notified_minutes]));
         const rows = statusOf(loaded);
+        // goals whose day is over in the last two weeks and that are still open: Home asks how they went
+        const { today } = await getClock(pool, userId);
+        const ended = (await pool.query(
+            `SELECT goals.id, goals.name, goals.kind, to_char(goals.due, 'YYYY-MM-DD') AS due, subjects.name AS subject_name
+            FROM goals JOIN subjects ON subjects.id = goals.subject_id
+            WHERE goals.user_id = $1 AND goals.status = 'active' AND NOT subjects.archived
+                AND goals.due < $2::date AND goals.due >= $2::date - 14
+            ORDER BY goals.due, goals.id`, [userId, today]
+        )).rows;
         res.json({
+            ended: ended.map((g) => ({ goalId: g.id, name: g.name, kind: g.kind, due: g.due, subjectName: g.subject_name })),
             goals: rows.map(({ g, status }) => ({
                 goalId: g.goal.id, name: g.goal.name, behindMinutes: status.behindMinutes,
                 conflictTaskIds: status.conflictTaskIds, freedMinutes: g.goal.freedMinutes,
@@ -1206,5 +1409,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
         res.json({ estimates, aiUsed, aiFailed });
     });
 
+    // for the AI's "Plan an exam" and "Shorten" (ai.js), which make, plan and read goals the same way
+    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError };
     return router;
 };

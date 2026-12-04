@@ -106,6 +106,8 @@ async function countUsage(db, userId, metric, { value = 0, platform = "web", at 
             forgetUsageAccount(userId);
             return false;
         }
+        // only consenting users get here, so only they are counted as planners (usageReport planners4of7)
+        await client.query("INSERT INTO active_days (user_id, day) VALUES ($1, $2::date) ON CONFLICT DO NOTHING", [userId, day]);
         // marks: [scope, period, metric]; the period of day / week is local midnight as an instant
         const wanted = [];
         for (const m of [metric, "*"]) {
@@ -162,6 +164,7 @@ async function cleanupUsage(db, now = new Date()) {
             (scope = 'hour' AND period < $1::timestamptz - interval '26 hours') OR
             (scope = 'day'  AND period < $1::timestamptz - interval '2 days') OR
             (scope = 'week' AND period < $1::timestamptz - interval '8 days')`, [now.toISOString()]);
+    await db.query("DELETE FROM active_days WHERE day < $1::timestamptz::date - 8", [now.toISOString()]);
     return rowCount;
 }
 
@@ -176,6 +179,7 @@ function startUsageCleanup(db, everyMs) {
 // Withdrawing the consent: the person's marks go at once
 async function withdrawUsage(db, userId) {
     await db.query("DELETE FROM usage_seen WHERE user_id = $1", [userId]);
+    await db.query("DELETE FROM active_days WHERE user_id = $1", [userId]);
     forgetUsageAccount(userId);
 }
 

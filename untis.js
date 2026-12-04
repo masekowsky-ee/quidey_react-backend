@@ -17,6 +17,7 @@ const { rateLimit } = require("express-rate-limit");
 const untis = require("./utils/untis");
 const { hasAiAccess } = require("./utils/access");
 const { available: aiAvailable, estimateHomeworkMinutes } = require("./utils/ai");
+const { insertSubject } = require("./utils/subjects");
 
 const FRESH_MS = 15 * 60 * 1000;
 const MANUAL_GAP_MS = 60 * 1000;
@@ -137,8 +138,7 @@ module.exports = function untisRouter({ pool }) {
                 const { rows: used } = await pool.query("SELECT color FROM subjects WHERE user_id = $1 AND NOT archived", [userId]);
                 const taken = new Set(used.map(r => r.color));
                 const color = SUBJECT_COLORS.find(c => !taken.has(c)) ?? SUBJECT_COLORS[used.length % SUBJECT_COLORS.length];
-                ({ rows: [subject] } = await pool.query(
-                    "INSERT INTO subjects (user_id, name, color, untis_name) VALUES ($1, $2, $3, $2) RETURNING id", [userId, name, color]));
+                subject = await insertSubject(pool, { userId, name, color, untisName: name });
             } else {
                 await pool.query("UPDATE subjects SET untis_name = COALESCE(untis_name, $2) WHERE id = $1", [subject.id, name]);
             }

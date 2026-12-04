@@ -248,6 +248,7 @@ app.use("/api/notebook", authenticateToken);
 app.use("/api/usage", authenticateToken);
 app.use("/api/ai", authenticateToken);
 app.use("/api/untis", authenticateToken);
+app.use("/api/ical", authenticateToken);
 // requests the apps queue while offline carry an Idempotency-Key: a retry never makes a second one
 app.use(["/api/tasks", "/api/sessions"], idempotency(pool));
 
@@ -276,7 +277,7 @@ function requirePro(req, res, next) {
 // the beacon (/api/usage) it allows
 const OPEN_WITHOUT_ACCESS = new Set(["/api/profile/usage-consent"]);
 app.use(
-    ["/api/tasks", "/api/groups", "/api/sessions", "/api/notes", "/api/task-groups", "/api/friends", "/api/shared-sessions", "/api/task-shares", "/api/profiles", "/api/profile", "/api/event-types", "/api/stats", "/api/feed", "/api/progress", "/api/families", "/api/push", "/api/focus", "/api/routines", "/api/notebook", "/api/avatars", "/api/ai", "/api/untis"],
+    ["/api/tasks", "/api/groups", "/api/sessions", "/api/notes", "/api/task-groups", "/api/friends", "/api/shared-sessions", "/api/task-shares", "/api/profiles", "/api/profile", "/api/event-types", "/api/stats", "/api/feed", "/api/progress", "/api/families", "/api/push", "/api/focus", "/api/routines", "/api/notebook", "/api/avatars", "/api/ai", "/api/untis", "/api/ical"],
     (req, res, next) => (OPEN_WITHOUT_ACCESS.has((req.baseUrl + req.path).replace(/\/+$/, "")) ? next() : requirePro(req, res, next))
 );
 
@@ -310,16 +311,21 @@ app.use("/api", rateLimit({
 }));
 
 // Study goals: below the overall limit, behind /api/tester's authenticateToken + requirePro above
-app.use("/api/tester/study", require("./study")({ pool, realtime, loadTask }));
+app.use("/api/tester/study/exam-periods", require("./examPeriods")({ pool }));
+app.use("/api/tester/study/semesters", require("./semesters")({ pool }));
+const studyRouter = require("./study")({ pool, realtime, loadTask });
+app.use("/api/tester/study", studyRouter);
 
 app.use("/api/notebook", express.json({ limit: "4mb" }));
 
 // The AI features with their daily allowances (ai.js): signed in, with app access, past the rate
 // limit; a scan's document is bigger than other requests, so only it gets a larger body limit here
 app.use("/api/ai/scan", express.json({ limit: "15mb" }));
-app.use("/api/ai", require("./ai")({ pool }));
+app.use("/api/ai", require("./ai")({ pool, study: studyRouter.goals }));
 // the timetable from WebUntis (untis.js)
 app.use("/api/untis", require("./untis")({ pool }));
+// the course timetable from an iCal link, university mode (ical.js)
+app.use("/api/ical", require("./ical")({ pool }));
 
 // ---------- input checks ----------
 // Ids from the URL: a positive integer, or null (answered with 404 instead of a database error)
@@ -525,7 +531,7 @@ const accessibleTaskIds = (param) =>
 // with me), shareId (my share of somebody else's task, to leave it) and
 // sharedWith: [{ shareId, status: 'pending' | 'accepted', user }] (everybody it was sent to),
 // and for a planned study session (goal_part_id) of the user's own goal: study_info
-// { goalId, goalName, partName, subjectName, subjectEmoji, subjectColor }, else null.
+// { goalId, goalName, partName, subjectName, subjectEmoji, subjectColor, goalShape, goalDue }, else null.
 // Add conditions with "AND ...".
 const TASK_SELECT = `
     SELECT tasks.id, tasks.name, tasks.due, to_char(tasks.due_time, 'HH24:MI') AS due_time,
@@ -541,7 +547,8 @@ const TASK_SELECT = `
         CASE WHEN study_goal.id IS NULL THEN NULL ELSE json_build_object(
             'goalId', study_goal.id, 'goalName', study_goal.name, 'partName', study_part.name,
             'subjectName', study_subject.name, 'subjectEmoji', study_subject.emoji, 'subjectColor', study_subject.color,
-            'goalShape', study_goal.shape
+            'goalShape', study_goal.shape, 'goalDue', to_char(study_goal.due, 'YYYY-MM-DD'),
+            'goalActive', (study_goal.status = 'active' AND NOT study_subject.archived)
         ) END AS study_info,
         COALESCE((
             SELECT array_agg(task_groups.group_id ORDER BY task_groups.group_id)
@@ -875,7 +882,7 @@ app.get("/api/me" , authenticateToken, async (req, res) => {
             proSales: PRO_BILLING,
             // Pro: paid (pro_until ahead) or a gift (is_pro); limits/usage only on the free plan
             pro: { active: hasPro(row), gift: row.is_pro, until: row.pro_until },
-            // Max (above Pro): a gift (is_max), a running subscription (max_until) or an admin
+            // the former Max, now the same as Pro (kept for older apps)
             max: { active: hasMax(row), gift: row.is_max, until: row.max_until },
             limits: limited(row) ? { ...FREE_LIMITS, statsDays: FREE_STATS_DAYS } : null,
             usage: limited(row) ? await usage(pool, row.id) : null,
@@ -3701,7 +3708,7 @@ function summarizeStats(row) {
 async function loadProfile(where, value, viewerId) {
     const result = await pool.query(
         `SELECT users.id, users.username, users.display_name, users.created_at, users.bio, users.status_text,
-            users.study, users.interests, users.profile_color, users.banner, users.avatar_emoji, users.show_stats,
+            users.study, users.interests, users.profile_color, users.banner, users.avatar_emoji, users.show_stats, users.show_in_rankings,
             users.level, users.avatar_frame, users.profile_title, users.showcase_badges, users.share_activity,
             users.show_online,
             friendships.id AS friendship_id, friendships.status AS friendship_status,
@@ -3761,7 +3768,7 @@ async function loadProfile(where, value, viewerId) {
         // pinned badges only while they are earned (the numbers can go down again)
         showcase: stats ? row.showcase_badges.filter(id => BADGES[id]?.(stats)) : row.showcase_badges,
         // only I see the switches themselves; friends see `stats: null` when it is off
-        ...(relation === "self" ? { showStats: row.show_stats, shareActivity: row.share_activity, showOnline: row.show_online } : {}),
+        ...(relation === "self" ? { showStats: row.show_stats, showInRankings: row.show_in_rankings, shareActivity: row.share_activity, showOnline: row.show_online } : {}),
         stats,
         ...(mutual ? {
             mutualFriends: mutual.rows.map(m => ({ ...publicUser(m), emoji: m.avatar_emoji, color: m.profile_color })),
@@ -3794,7 +3801,7 @@ app.get("/api/profile", async (req, res) => {
 
 // Set up my profile. Every field is optional, only the ones sent change; empty text or null clears:
 // { bio, status, study, interests: [...], color, banner, emoji, frame, title, showcase: [...],
-// showStats, shareActivity, showOnline }. Choices above my level: 403 LEVEL_LOCKED { field, level }.
+// showStats, showInRankings, shareActivity, showOnline }. Choices above my level: 403 LEVEL_LOCKED { field, level }.
 // Answers with my profile.
 app.put("/api/profile", async (req, res) => {
     const body = req.body ?? {};
@@ -3845,7 +3852,7 @@ app.put("/api/profile", async (req, res) => {
         gated.showcase = { column: "showcase_badges", value: list };
     }
 
-    for (const [field, column] of [["showStats", "show_stats"], ["shareActivity", "share_activity"], ["showOnline", "show_online"]]) {
+    for (const [field, column] of [["showStats", "show_stats"], ["showInRankings", "show_in_rankings"], ["shareActivity", "share_activity"], ["showOnline", "show_online"]]) {
         if (!(field in body)) continue;
         if (typeof body[field] !== "boolean") return invalidInput(res, field);
         columns[column] = body[field];
@@ -6152,44 +6159,7 @@ async function announceFeed(userId) {
     }
 }
 
-// My level, XP and today's and this week's challenges (completing what is reached)
-app.get("/api/progress", async (req, res) => {
-    try {
-        res.json(await progress.evaluateProgress(pool, req.user.userId, announceFeed));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-// This week among friends: XP since Monday (and the current streak) of me and the friends who
-// show their statistics, most first
-app.get("/api/progress/friends", async (req, res) => {
-    const me = req.user.userId;
-    try {
-        const people = await pool.query(
-            `SELECT id, username, display_name, avatar_emoji, profile_color, level, show_online,
-                to_char(date_trunc('week', now() AT TIME ZONE COALESCE((SELECT timezone FROM users WHERE id = $1), 'Europe/Berlin')), 'YYYY-MM-DD') AS monday
-            FROM users WHERE id = $1 OR (show_stats AND id IN (${friendIdsOf("$1::int")}))`,
-            [me]
-        );
-        const monday = people.rows.find(row => row.id === me)?.monday ?? null;
-        const ids = people.rows.map(row => row.id);
-        const [xp, streaks] = await Promise.all([progress.loadXp(pool, ids, monday), progress.loadStreaks(pool, ids)]);
-        const ranking = people.rows
-            .map(row => ({
-                user: { ...publicUser(row), emoji: row.avatar_emoji, color: row.profile_color, level: row.level },
-                weekXp: xp[row.id]?.xp ?? 0,
-                // days with focus in a row, and whether they have the app open (not for me)
-                streak: streaks[row.id] ?? 0,
-                ...(row.id === me ? {} : { online: showsOnline(row) }),
-                me: row.id === me,
-            }))
-            .sort((a, b) => b.weekXp - a.weekXp || a.user.username.localeCompare(b.user.username));
-        res.json({ weekStart: monday, ranking });
-    } catch (err) {
-        serverError(res, err);
-    }
-});
+app.use("/api/progress", require("./progress")({ pool, announceFeed, friendIdsOf, publicUser, showsOnline, serverError }));
 
 // ---------- Feed ----------
 // What my friends and I did: a day's focus, challenges, levels, streaks, and short posts. Only
@@ -6463,12 +6433,13 @@ app.post("/api/push/test", pushTestLimiter, async (req, res) => {
 });
 
 // ---------- Quidey Pro (utils/billing.js) ----------
-// Pro supports the development: 2,99 € a month or 25 € a year, through Stripe (web) or Google
+// Pro, the one paid plan (heavier AI use), supports the development: 3,99 € a month or 33 € a year
+// (the yearly price keeps the old Max ratio, 49 € to 5,99 €), through Stripe (web) or Google
 // Play (Android app). These routes need only a signed-in account (not app access: somebody
 // without access may buy Pro to get in). The webhooks and the cancel button are public.
 const FRONTEND_URL = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
 // shown in the app; the real prices live at Stripe / in the Play Console (keep them the same)
-const PRO_PRICES = { currency: "EUR", monthly: 2.99, yearly: 25, max: { monthly: 5.99, yearly: 49 } };
+const PRO_PRICES = { currency: "EUR", monthly: 3.99, yearly: 33 };
 
 const billingLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -6486,7 +6457,7 @@ const proChanged = (userId) => {
     realtime.toUser(userId, "pro:changed", {});
 };
 
-// My Pro / Max: { active, gift, until, tier, maxUntil, subscription, paymentPastDue, canManageStripe, stripe, stripeMax, play, prices, playAccountId }
+// My Pro: { active, gift, until, subscription, canManageStripe, stripe, play, prices, playAccountId }
 app.get("/api/billing", authenticateToken, requireProBilling, async (req, res) => {
     try {
         res.json({ ...(await billing.proStatus(pool, req.user.userId)), prices: PRO_PRICES, playAccountId: billing.playAccountId(req.user.userId) });
@@ -6495,31 +6466,18 @@ app.get("/api/billing", authenticateToken, requireProBilling, async (req, res) =
     }
 });
 
-// Stripe Checkout for { tier: 'pro' | 'max' (default pro), plan: 'monthly' | 'yearly' }: { url } to send
-// the browser to, or { upgraded: true } when a running Stripe Pro was changed to Max in place (prorated);
-// 409 PAYMENT_PAST_DUE for Max while a Stripe Pro waits for its payment (nothing created at Stripe)
+// Stripe Checkout for { plan: 'monthly' | 'yearly' }: { url } to send the browser to
 app.post("/api/billing/checkout", authenticateToken, requireProBilling, billingLimiter, async (req, res) => {
     if (!billing.STRIPE_ENABLED) return res.status(503).json({ error: "Payments are not set up", code: "BILLING_DISABLED" });
     const plan = req.body?.plan;
-    const tier = req.body?.tier ?? "pro";
     if (!billing.PLANS.includes(plan)) return invalidInput(res, "plan");
-    if (!billing.TIERS.includes(tier)) return invalidInput(res, "tier");
-    // an installation without the Max prices sells Pro only
-    if (tier === "max" && !billing.STRIPE_MAX_ENABLED) return res.status(503).json({ error: "Payments are not set up", code: "BILLING_DISABLED" });
     try {
         const status = await billing.proStatus(pool, req.user.userId);
-        // a running subscription is changed in the portal, not bought twice (Pro to Max is the exception)
-        const has = tier === "max" ? status.tier === "max" : Boolean(status.until && new Date(status.until) > new Date());
-        if (has) return res.status(409).json({ error: `You already have ${tier === "max" ? "Max" : "Pro"}`, code: "ALREADY_SUBSCRIBED" });
-        // a Stripe Pro waiting for its payment can't be changed in place, and a new Checkout would
-        // be a second subscription beside it: settle the payment in the portal first
-        if (tier === "max" && status.paymentPastDue) return res.status(409).json({ error: "Settle the open Pro payment first", code: "PAYMENT_PAST_DUE" });
+        // a running subscription is changed in the portal, not bought twice
+        if (status.until && new Date(status.until) > new Date()) return res.status(409).json({ error: "You already have Pro", code: "ALREADY_SUBSCRIBED" });
         const language = LANGUAGES.includes(req.body?.language) ? req.body.language : "de";
-        const result = await billing.stripeCheckout(pool, { userId: req.user.userId, tier, plan, language, frontendUrl: FRONTEND_URL });
-        if (result.upgraded) proChanged(req.user.userId);
-        res.json(result);
+        res.json(await billing.stripeCheckout(pool, { userId: req.user.userId, plan, language, frontendUrl: FRONTEND_URL }));
     } catch (err) {
-        if (err?.code === "PAYMENT_PAST_DUE") return res.status(409).json({ error: "Settle the open Pro payment first", code: "PAYMENT_PAST_DUE" });
         serverError(res, err);
     }
 });
@@ -7538,241 +7496,10 @@ app.delete("/api/tester/notebook/trash", async (req, res) => {
     }
 });
 
-// ---------- collections (testers first) ----------
-// Things that belong together, whatever they are: tasks, events and notes in one collection
-// (e.g. "Klausur Mathe": the exam, the tasks to learn for it, the formula sheet). One thing can
-// be in several collections; an entry goes when its task or note is deleted. Tasks are the ones I
-// can see (mine and the accepted shares), notes my own outside the trash.
-// { id, name, emoji, color, description, items: [{ kind: 'task' | 'note', id, addedAt }] }
-const COLLECTIONS_MAX = 100;
-const COLLECTION_ITEMS_MAX = 200;
-const COLLECTION_NAME_MAX = 60;
-const COLLECTION_DESCRIPTION_MAX = 500;
-const COLLECTION_KINDS = ["task", "note"];
-
-function cleanCollection(body, partial) {
-    const out = {};
-    if (!partial || body.name !== undefined) {
-        const name = cleanText(body.name, COLLECTION_NAME_MAX);
-        if (!name) return { field: "name" };
-        out.name = name;
-    }
-    if (body.emoji !== undefined) {
-        const emoji = cleanText(body.emoji, EMOJI_MAX);
-        if (emoji === undefined) return { field: "emoji" };
-        out.emoji = emoji;
-    }
-    if (body.color !== undefined) {
-        if (body.color !== null && cleanColor(body.color) === undefined) return { field: "color" };
-        out.color = body.color;
-    }
-    if (body.description !== undefined) {
-        const description = cleanText(body.description, COLLECTION_DESCRIPTION_MAX);
-        if (description === undefined) return { field: "description" };
-        out.description = description ?? "";
-    }
-    return { values: out };
-}
-
-// { kind, id } of a thing to put in, or null
-const cleanItem = (item) => (item && COLLECTION_KINDS.includes(item.kind) && idParam(item.id) ? { kind: item.kind, id: idParam(item.id) } : null);
-
-// whether I may put this thing in a collection
-async function itemMine(item, userId) {
-    if (item.kind === "task") return taskVisible(item.id, userId);
-    const check = await pool.query("SELECT 1 FROM notebook_notes WHERE id = $1 AND user_id = $2 AND trashed_at IS NULL", [item.id, userId]);
-    return check.rows.length > 0;
-}
-
-// my collections (or the one with this id), each with what is in it
-async function loadCollections(userId, id = null) {
-    const rows = (await pool.query(
-        `SELECT * FROM collections WHERE user_id = $1 ${id ? "AND id = $2" : ""} ORDER BY updated_at DESC`,
-        id ? [userId, id] : [userId]
-    )).rows;
-    if (rows.length === 0) return [];
-    const items = (await pool.query(
-        `SELECT collection_id, task_id, note_id, added_at FROM collection_items
-        WHERE collection_id = ANY($1::int[])
-            AND (task_id IS NULL OR task_id IN (${accessibleTaskIds("$2")}))
-            AND (note_id IS NULL OR note_id IN (SELECT id FROM notebook_notes WHERE user_id = $2 AND trashed_at IS NULL))
-        ORDER BY added_at, id`,
-        [rows.map(row => row.id), userId]
-    )).rows;
-    return rows.map(row => ({
-        id: row.id,
-        name: row.name,
-        emoji: row.emoji,
-        color: row.color,
-        description: row.description,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-        items: items.filter(item => item.collection_id === row.id)
-            .map(item => ({ kind: item.task_id ? "task" : "note", id: item.task_id ?? item.note_id, addedAt: item.added_at })),
-    }));
-}
-const oneCollection = async (userId, id) => (await loadCollections(userId, id))[0] ?? null;
-
-const addItem = (collectionId, item) => pool.query(
-    `INSERT INTO collection_items (collection_id, ${item.kind}_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-    [collectionId, item.id]
-);
-
-// For testers collections take the place of groups. Their first look at their collections takes
-// their groups over, once (users.groups_imported_at): one collection per group with its tasks,
-// name, colour and description (none for a group whose name a collection has already). The
-// groups themselves stay as they were, for when the test is over.
-async function importGroupsOnce(userId) {
-    const client = await pool.connect();
-    try {
-        await client.query("BEGIN");
-        const claimed = await client.query(
-            "UPDATE users SET groups_imported_at = now() WHERE id = $1 AND groups_imported_at IS NULL RETURNING id", [userId]);
-        if (claimed.rows.length === 0) {
-            await client.query("ROLLBACK");
-            return;
-        }
-        const groups = (await client.query(
-            `SELECT id, name, color, description FROM groups
-            WHERE user_id = $1 AND name <> 'all'
-                AND NOT EXISTS (SELECT 1 FROM collections WHERE collections.user_id = $1 AND lower(collections.name) = lower(groups.name))
-            ORDER BY id`,
-            [userId]
-        )).rows;
-        let count = (await client.query("SELECT count(*)::int AS n FROM collections WHERE user_id = $1", [userId])).rows[0].n;
-        for (const group of groups) {
-            if (count >= COLLECTIONS_MAX) break;
-            const name = cleanText(group.name.trim().slice(0, COLLECTION_NAME_MAX), COLLECTION_NAME_MAX);
-            if (!name) continue;
-            const description = cleanText((group.description ?? "").trim().slice(0, COLLECTION_DESCRIPTION_MAX), COLLECTION_DESCRIPTION_MAX) ?? "";
-            const saved = await client.query(
-                "INSERT INTO collections (user_id, name, color, description) VALUES ($1, $2, $3, $4) RETURNING id",
-                [userId, name, cleanColor(group.color) ?? null, description]
-            );
-            await client.query(
-                `INSERT INTO collection_items (collection_id, task_id)
-                SELECT $1, task_id FROM task_groups
-                WHERE group_id = $2 AND task_id IN (${accessibleTaskIds("$3")})
-                ORDER BY task_id LIMIT ${COLLECTION_ITEMS_MAX}
-                ON CONFLICT DO NOTHING`,
-                [saved.rows[0].id, group.id, userId]
-            );
-            count += 1;
-        }
-        await client.query("COMMIT");
-    } catch (err) {
-        await client.query("ROLLBACK").catch(() => {});
-        throw err;
-    } finally {
-        client.release();
-    }
-}
-
-app.get("/api/tester/collections", async (req, res) => {
-    try {
-        await importGroupsOnce(req.user.userId);
-        res.json(await loadCollections(req.user.userId));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-// { name, emoji?, color?, description?, items?: [{ kind, id }] } (e.g. started from an event: with it in)
-app.post("/api/tester/collections", async (req, res) => {
-    const body = req.body ?? {};
-    const { field, values } = cleanCollection(body, false);
-    if (field) return invalidInput(res, field);
-    if (body.items !== undefined && (!Array.isArray(body.items) || body.items.length > COLLECTION_ITEMS_MAX)) return invalidInput(res, "items");
-    const items = (body.items ?? []).map(cleanItem);
-    if (items.some(item => !item)) return invalidInput(res, "items");
-    try {
-        for (const item of items) if (!await itemMine(item, req.user.userId)) return notFound(res, item.kind === "task" ? "Task" : "Note");
-        const count = await pool.query("SELECT count(*)::int AS n FROM collections WHERE user_id = $1", [req.user.userId]);
-        if (count.rows[0].n >= COLLECTIONS_MAX) return res.status(409).json({ error: "Too many collections", code: "COLLECTION_LIMIT" });
-        const saved = await pool.query(
-            "INSERT INTO collections (user_id, name, emoji, color, description) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            [req.user.userId, values.name, values.emoji ?? null, values.color ?? null, values.description ?? ""]
-        );
-        const id = saved.rows[0].id;
-        for (const item of items) await addItem(id, item);
-        res.status(201).json(await oneCollection(req.user.userId, id));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-app.put("/api/tester/collections/:id", async (req, res) => {
-    const id = idParam(req.params.id);
-    if (!id) return notFound(res, "Collection");
-    const { field, values } = cleanCollection(req.body ?? {}, true);
-    if (field) return invalidInput(res, field);
-    const columns = Object.keys(values);
-    try {
-        const result = await pool.query(
-            `UPDATE collections SET ${[...columns.map((column, i) => `${column} = $${i + 3}`), "updated_at = now()"].join(", ")}
-            WHERE id = $1 AND user_id = $2 RETURNING id`,
-            [id, req.user.userId, ...columns.map(column => values[column])]
-        );
-        if (result.rows.length === 0) return notFound(res, "Collection");
-        res.json(await oneCollection(req.user.userId, id));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-// deleting a collection keeps its tasks and notes
-app.delete("/api/tester/collections/:id", async (req, res) => {
-    const id = idParam(req.params.id);
-    if (!id) return notFound(res, "Collection");
-    try {
-        const result = await pool.query("DELETE FROM collections WHERE id = $1 AND user_id = $2 RETURNING id", [id, req.user.userId]);
-        if (result.rows.length === 0) return notFound(res, "Collection");
-        res.json({ deleted: id });
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-// puts a task / event / note in: { kind, id } → the collection (201; 200 when it was in already)
-app.post("/api/tester/collections/:id/items", async (req, res) => {
-    const id = idParam(req.params.id);
-    if (!id) return notFound(res, "Collection");
-    const item = cleanItem(req.body);
-    if (!item) return invalidInput(res, "item");
-    try {
-        const collection = await oneCollection(req.user.userId, id);
-        if (!collection) return notFound(res, "Collection");
-        if (!await itemMine(item, req.user.userId)) return notFound(res, item.kind === "task" ? "Task" : "Note");
-        if (collection.items.some(entry => entry.kind === item.kind && entry.id === item.id)) return res.json(collection);
-        if (collection.items.length >= COLLECTION_ITEMS_MAX) return res.status(409).json({ error: "Collection is full", code: "COLLECTION_FULL" });
-        await addItem(id, item);
-        await pool.query("UPDATE collections SET updated_at = now() WHERE id = $1", [id]);
-        res.status(201).json(await oneCollection(req.user.userId, id));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
-
-// takes a thing out (the thing itself stays) → the collection
-app.delete("/api/tester/collections/:id/items/:kind/:itemId", async (req, res) => {
-    const id = idParam(req.params.id);
-    const item = cleanItem({ kind: req.params.kind, id: req.params.itemId });
-    if (!id || !item) return notFound(res, "Collection");
-    try {
-        const removed = await pool.query(
-            `DELETE FROM collection_items USING collections
-            WHERE collection_items.collection_id = collections.id AND collections.id = $1 AND collections.user_id = $2
-                AND collection_items.${item.kind}_id = $3
-            RETURNING collection_items.id`,
-            [id, req.user.userId, item.id]
-        );
-        if (removed.rows.length === 0) return notFound(res, "Entry");
-        await pool.query("UPDATE collections SET updated_at = now() WHERE id = $1", [id]);
-        res.json(await oneCollection(req.user.userId, id));
-    } catch (err) {
-        serverError(res, err);
-    }
-});
+// ---------- collections (collections.js) ----------
+app.use("/api/tester/collections", require("./collections")({
+    pool, cleanText, cleanColor, EMOJI_MAX, idParam, invalidInput, notFound, serverError, taskVisible, accessibleTaskIds,
+}));
 
 // ---------- the arcade ----------
 // Small games for everybody signed in, also while waiting for beta access (so no requirePro).

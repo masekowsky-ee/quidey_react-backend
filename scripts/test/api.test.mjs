@@ -40,6 +40,14 @@ const AI_FAKE = {
         color: "blue", eventType: "school", remindersMinutesBefore: [15, 99999], priority: null,
     },
     "homework-minutes": { minutes: 45 },
+    "scan-syllabus": { subjects: [
+        { name: " Mathe ", topics: ["Integrale", "Integrale", " ", "Reihen"] },
+        { name: "Leer", topics: [] },
+        { name: "Bio", topics: ["Zellatmung"] },
+    ] },
+    "plan-exam": { parts: [{ name: "Grenzwerte", minutes: 5 }, { name: "Integrale", minutes: 5000 }, { name: " ", minutes: 60 }, { name: "Reihen", minutes: 90 }] },
+    // part ids the test gives its goal's parts (SHORTEN_IDS), and one that isn't the goal's
+    "shorten-plan": { parts: [{ id: 2000000001, minutes: 300 }, { id: 2000000002, minutes: 5 }, { id: 1, minutes: 15 }] },
     scan: {
         plan: {
             name: "Biologie Klausur", kind: "exam", due: "2099-03-02", subject: "Biologie",
@@ -136,7 +144,7 @@ before(async () => {
             GOOGLE_CLIENT_IDS: GOOGLE_CLIENT,
             // the AI answers from fixed replies (utils/ai.js), never the real API; "AI_FAIL" in the input fails
             ANTHROPIC_API_KEY: "", AI_FAKE: JSON.stringify(AI_FAKE), QUOTA_SCAN: "1", QUOTA_AI_LINE: "5",
-            UNTIS_TEST_BASE: fakeUntis.base, UNTIS_SECRET: "a-test-secret-for-untis-that-is-long-enough",
+            UNTIS_TEST_BASE: fakeUntis.base, ICAL_TEST_BASE: fakeUntis.base, UNTIS_SECRET: "a-test-secret-for-untis-that-is-long-enough",
             GOOGLE_TEST_CERTS: JSON.stringify({ [GOOGLE_KID]: GOOGLE_KEY.publicKey.export({ type: "spki", format: "pem" }) }),
         },
     });
@@ -2340,9 +2348,9 @@ describe("progress: XP, levels and challenges", () => {
         assert.deepEqual(r.ranking.map(row => row.user.username), ["pia", "tom"]);
         assert.ok(r.ranking[0].weekXp > 0);
         assert.equal(r.ranking[1].me, true);
-        await sql("UPDATE users SET show_stats = false WHERE id = $1", [pia.id]);
+        await sql("UPDATE users SET show_in_rankings = false WHERE id = $1", [pia.id]);
         assert.deepEqual((await call("GET", "/api/progress/friends", null, tom.token)).data.ranking.map(row => row.user.username), ["tom"]);
-        await sql("UPDATE users SET show_stats = true WHERE id = $1", [pia.id]);
+        await sql("UPDATE users SET show_in_rankings = true WHERE id = $1", [pia.id]);
     });
 });
 
@@ -3567,9 +3575,7 @@ describe("Quidey Pro: billing", () => {
         assert.equal(status.active, false);
         assert.equal(status.stripe, false);
         assert.equal(status.play, false);
-        assert.deepEqual(status.prices, { currency: "EUR", monthly: 2.99, yearly: 25, max: { monthly: 5.99, yearly: 49 } });
-        assert.equal(status.tier, null);
-        assert.equal(status.stripeMax, false);
+        assert.deepEqual(status.prices, { currency: "EUR", monthly: 3.99, yearly: 33 });
         assert.match(status.playAccountId, /^[0-9a-f]{64}$/);
         assert.equal((await call("POST", "/api/billing/checkout", { plan: "monthly" }, out.token)).data.code, "BILLING_DISABLED");
         assert.equal((await call("POST", "/api/billing/play", { purchaseToken: "abcdefghijkl" }, out.token)).data.code, "BILLING_DISABLED");
@@ -4598,7 +4604,7 @@ describe("study plan", () => {
             assert.equal(t.plan_pinned, false);
             assert.deepEqual(t.study, {
                 goalId: g.id, goalName: "Hausarbeit", partName: t.name,
-                subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "green", goalShape: "circle",
+                subjectName: "Statistik", subjectEmoji: "📊", subjectColor: "green", goalShape: "circle", goalDue: g.due, goalActive: true,
             });
         }
         const plain = tasks.find(t => t.name === "Einkaufen");
@@ -5352,6 +5358,182 @@ describe("Lernen as school life: grades and averages", () => {
         assert.deepEqual((await t.subjects())[0].other, { avg: 13, n: 1 });
     });
 
+    test("grades without a goal: written / oral, own list, validation, in the subject's means", async () => {
+        const t = await setup("gradegil");
+        const tok = t.user.token;
+        const G = `${S}/grades`;
+        const made = await call("POST", G, { subjectId: t.subject.id, name: "Mündlich 1. Halbjahr", kind: "oral", grade: 9, day: daysFromToday(-3) }, tok);
+        assert.equal(made.status, 201, JSON.stringify(made.data));
+        assert.deepEqual(Object.keys(made.data).sort(), ["day", "grade", "id", "kind", "name", "subjectId"]);
+        assert.equal(made.data.grade, 9);
+        for (const bad of [{ kind: "sung" }, { grade: 16 }, { grade: "9" }, { name: "" }, { day: "2026-02-30" }]) {
+            const r = await call("POST", G, { subjectId: t.subject.id, name: "x", kind: "oral", grade: 9, day: daysFromToday(0), ...bad }, tok);
+            assert.equal(r.status, 400, JSON.stringify(bad));
+        }
+        const quiz = await call("POST", G, { subjectId: t.subject.id, name: "Test", kind: "written", grade: 13, day: daysFromToday(-1) }, tok);
+        const exam = await t.make("exam", "K1");
+        await t.done(exam);
+        await t.grade(exam, 11);
+        let [subject] = await t.subjects();
+        assert.deepEqual(subject.exam, { avg: 12, n: 2 });
+        assert.deepEqual(subject.other, { avg: 9, n: 1 });
+        assert.deepEqual(subject.final, { avg: 10.5 });
+        assert.equal(subject.writtenShare, 50);
+
+        // the account's share, then the subject's own
+        assert.equal((await call("PUT", `${S}/settings`, { gradeWrittenWeight: 101 }, tok)).status, 400);
+        assert.equal((await call("PUT", `${S}/settings`, { gradeWrittenWeight: 75 }, tok)).data.gradeWrittenWeight, 75);
+        assert.deepEqual((await t.subjects())[0].final, { avg: 11.25 });
+        const own = await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: 0 }, tok);
+        assert.equal(own.data.writtenWeight, 0);
+        [subject] = await t.subjects();
+        assert.deepEqual(subject.final, { avg: 9 });
+        assert.equal(subject.writtenShare, 0);
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: 50.5 }, tok)).status, 400);
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: null }, tok)).data.writtenWeight, null);
+
+        // marks: answered in the account's scale
+        await call("PUT", `${S}/settings`, { gradeScale: "marks" }, tok);
+        const list = (await call("GET", `${G}?subject=${t.subject.id}`, null, tok)).data;
+        assert.deepEqual(list.map((g) => [g.name, g.grade]), [["Test", 1.3], ["Mündlich 1. Halbjahr", 2.7]]);
+        const edited = await call("PATCH", `${G}/${quiz.data.id}`, { grade: 2, name: "Test 1" }, tok);
+        assert.equal(edited.data.grade, 2);
+        assert.equal(edited.data.name, "Test 1");
+
+        const other = await member("gradegunda");
+        assert.equal((await call("GET", G, null, other.token)).data.length, 0);
+        assert.equal((await call("PATCH", `${G}/${quiz.data.id}`, { grade: 1 }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${G}/${quiz.data.id}`, null, other.token)).status, 404);
+        assert.equal((await call("POST", G, { subjectId: t.subject.id, name: "x", kind: "oral", grade: 1, day: daysFromToday(0) }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${G}/${quiz.data.id}`, null, tok)).status, 200);
+        assert.equal((await call("GET", G, null, tok)).data.length, 1);
+    });
+
+    test("status lists goals whose day is over in the last two weeks and that are still open", async () => {
+        const t = await setup("gradeelli");
+        const recent = await t.make("exam", "Vorbei");
+        const old = await t.make("exam", "Lange her");
+        const finished = await t.make("exam", "Fertig");
+        await t.make("exam", "Kommt noch");
+        await sql("UPDATE goals SET due = $2 WHERE id = $1", [recent.id, daysFromToday(-1)]);
+        await sql("UPDATE goals SET due = $2 WHERE id = $1", [old.id, daysFromToday(-20)]);
+        await sql("UPDATE goals SET due = $2, status = 'done' WHERE id = $1", [finished.id, daysFromToday(-2)]);
+        const { ended } = (await call("GET", `${S}/status`, null, t.user.token)).data;
+        assert.deepEqual(ended, [{ goalId: recent.id, name: "Vorbei", kind: "exam", due: daysFromToday(-1), subjectName: "Mathe" }]);
+    });
+
+    test("study mode: school by default, university round-trips, bad values are refused, a PUT without it keeps it", async () => {
+        const t = await setup("modemia");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "school");
+        const set = await call("PUT", `${S}/settings`, { studyMode: "university" }, t.user.token);
+        assert.equal(set.status, 200);
+        assert.equal(set.data.studyMode, "university");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "university");
+        for (const bad of ["college", "", null, 1]) {
+            const r = await call("PUT", `${S}/settings`, { studyMode: bad }, t.user.token);
+            assert.equal(r.status, 400, JSON.stringify(bad));
+            assert.equal(r.data.code, "invalid_input");
+        }
+        const other = await call("PUT", `${S}/settings`, { gradeScale: "marks" }, t.user.token);
+        assert.equal(other.data.studyMode, "university");
+        assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "university");
+    });
+
+    test("exam periods: own list, validation, cap, goals take the period's start as date, deleting keeps the goal", async () => {
+        const t = await setup("periodpia");
+        const P = `${S}/exam-periods`;
+        const tok = t.user.token;
+        const start = daysFromToday(30);
+        const made = await call("POST", P, { name: "Winter", startsOn: start, endsOn: daysFromToday(44) }, tok);
+        assert.equal(made.status, 201);
+        assert.deepEqual(Object.keys(made.data).sort(), ["endsOn", "id", "name", "startsOn"]);
+        for (const bad of [{ name: "" }, { name: "x", startsOn: "2027-13-01", endsOn: start }, { name: "x", startsOn: start, endsOn: daysFromToday(3) }]) {
+            assert.equal((await call("POST", P, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { endsOn: daysFromToday(2) }, tok)).status, 400);
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { name: "Winter 27" }, tok)).data.name, "Winter 27");
+        const other = await member("periodpete");
+        assert.equal((await call("GET", P, null, other.token)).data.length, 0);
+        assert.equal((await call("PATCH", `${P}/${made.data.id}`, { name: "x" }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${P}/${made.data.id}`, null, other.token)).status, 404);
+
+        const goalBody = { subjectId: t.subject.id, kind: "exam", name: "Analysis", planMode: "days", parts: [{ name: "x", estimateMinutes: 60 }] };
+        assert.equal((await call("POST", `${S}/goals`, { ...goalBody, examPeriodId: made.data.id }, other.token)).status, 404);
+        const goal = await call("POST", `${S}/goals`, { ...goalBody, examPeriodId: made.data.id }, tok);
+        assert.equal(goal.status, 201, JSON.stringify(goal.data));
+        assert.equal(goal.data.due, start);
+        assert.equal(goal.data.examPeriodId, made.data.id);
+        const own = await call("POST", `${S}/goals`, { ...goalBody, name: "B", examPeriodId: made.data.id, due: daysFromToday(35) }, tok);
+        assert.equal(own.data.due, daysFromToday(35));
+        const free = await call("POST", `${S}/goals`, { ...goalBody, name: "C", due: daysFromToday(9) }, tok);
+        assert.equal(free.data.examPeriodId, null);
+        const moved = await call("PATCH", `${S}/goals/${free.data.id}`, { examPeriodId: made.data.id }, tok);
+        assert.equal(moved.data.due, start);
+        assert.equal((await call("PATCH", `${S}/goals/${free.data.id}`, { examPeriodId: 999999 }, tok)).status, 404);
+
+        assert.equal((await call("DELETE", `${P}/${made.data.id}`, null, tok)).status, 204);
+        const after = await call("GET", `${S}/goals/${goal.data.id}`, null, tok);
+        assert.equal(after.data.examPeriodId, null);
+        assert.equal(after.data.due, start);
+
+        for (let i = 0; i < 20; i++) assert.equal((await call("POST", P, { name: `P${i}`, startsOn: start, endsOn: start }, tok)).status, 201);
+        assert.equal((await call("POST", P, { name: "one more", startsOn: start, endsOn: start }, tok)).status, 403);
+    });
+
+    test("semesters: own list, validation, subjects take one with credits, archiving takes the subjects along, credits-weighted average", async () => {
+        const t = await setup("semsina");
+        const M = `${S}/semesters`;
+        const tok = t.user.token;
+        const made = await call("POST", M, { name: "WS 26/27", startsOn: "2026-10-01", endsOn: "2027-03-31" }, tok);
+        assert.equal(made.status, 201);
+        assert.deepEqual(made.data, { id: made.data.id, name: "WS 26/27", startsOn: "2026-10-01", endsOn: "2027-03-31", archived: false });
+        for (const bad of [{ name: "" }, { name: "x", startsOn: "2027-13-01" }, { name: "x", startsOn: "2027-02-01", endsOn: "2027-01-01" }, { name: "x", archived: 1 }]) {
+            assert.equal((await call("POST", M, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        const other = await member("semsam");
+        assert.deepEqual((await call("GET", M, null, other.token)).data.semesters, []);
+        assert.equal((await call("PATCH", `${M}/${made.data.id}`, { name: "x" }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${M}/${made.data.id}`, null, other.token)).status, 404);
+        // somebody else's semester can't take a subject
+        assert.equal((await call("POST", `${S}/subjects`, { name: "Fremd", semesterId: made.data.id }, other.token)).status, 404);
+
+        const ana = await call("POST", `${S}/subjects`, { name: "Analysis", semesterId: made.data.id, credits: 10 }, tok);
+        assert.equal(ana.status, 201, JSON.stringify(ana.data));
+        assert.equal(ana.data.semesterId, made.data.id);
+        assert.equal(ana.data.credits, 10);
+        for (const bad of [{ credits: 61 }, { credits: -1 }, { credits: "5" }, { semesterId: "x" }]) {
+            assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, bad, tok)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { semesterId: 999999 }, tok)).status, 404);
+        const moved = await call("PATCH", `${S}/subjects/${t.subject.id}`, { semesterId: made.data.id, credits: 5 }, tok);
+        assert.equal(moved.data.semesterId, made.data.id);
+        assert.equal(moved.data.credits, 5);
+
+        // Mathe 6 points (5 credits), Analysis 12 points (10 credits): (30 + 120) / 15 = 10
+        const grade = async (subjectId, name, points) => {
+            const goal = (await call("POST", `${S}/goals`, {
+                subjectId, kind: "exam", name, due: daysFromToday(5), planMode: "days", parts: [{ name: "x", estimateMinutes: 60 }],
+            }, tok)).data;
+            await call("PATCH", `${S}/goals/${goal.id}`, { status: "done" }, tok);
+            await call("PATCH", `${S}/goals/${goal.id}`, { grade: points }, tok);
+        };
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: null, credits: 0 });
+        await grade(t.subject.id, "K1", 6);
+        await grade(ana.data.id, "K2", 12);
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: 10, credits: 15 });
+        await call("PUT", `${S}/settings`, { gradeScale: "marks" }, tok);
+        assert.deepEqual((await call("GET", M, null, tok)).data.average, { grade: 2.3, credits: 15 });
+
+        const archived = await call("PATCH", `${M}/${made.data.id}`, { archived: true }, tok);
+        assert.equal(archived.data.archived, true);
+        assert.ok((await t.subjects()).every((s) => s.archived));
+        await call("PATCH", `${M}/${made.data.id}`, { archived: false }, tok);
+        assert.ok((await t.subjects()).every((s) => !s.archived));
+
+        assert.equal((await call("DELETE", `${M}/${made.data.id}`, null, tok)).status, 204);
+        assert.ok((await t.subjects()).every((s) => s.semesterId === null && s.credits !== null));
+    });
+
     test("the scale is the account's: marks in, the same points stored, shown back as marks", async () => {
         const t = await setup("gradegerd");
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.gradeScale, "points");
@@ -5465,6 +5647,136 @@ describe("trial version: all features with the free plan's limits, chosen on the
     });
 });
 
+describe("AI: plan an exam from its date and topics", () => {
+    const S = "/api/tester/study";
+    // a tester without Pro: app access, no AI access
+    const freeUser = async (name) => {
+        const user = await member(name, { pro: false });
+        await sql("UPDATE users SET is_tester = true WHERE id = $1", [user.id]);
+        return user;
+    };
+    const subjectOf = async (user) => (await call("POST", `${S}/subjects`, { name: "Mathe" }, user.token)).data;
+
+    test("a free account plans an exam: goal with the AI's parts and a review, planned, one of three a month used", async () => {
+        const fay = await freeUser("examfay");
+        const before = await call("GET", "/api/ai/quota", null, fay.token);
+        assert.equal(before.data.available, false);
+        assert.equal(before.data.examPlan.available, true);
+        assert.equal(before.data.examPlan.max, 3);
+        assert.equal(before.data.examPlan.used, 0);
+        assert.equal(before.data.examPlan.period, "month");
+        const subject = await subjectOf(fay);
+        const r = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["Grenzwerte", "Integrale", "Reihen"] }, fay.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        const { goal } = r.data;
+        assert.deepEqual([goal.kind, goal.name, goal.due, goal.planMode, goal.subjectId], ["exam", "Mathe Klausur", daysFromToday(20), "days", subject.id]);
+        assert.deepEqual(goal.parts.map(p => [p.name, p.estimateMinutes, p.estimateSource, p.role]), [
+            ["Grenzwerte", 15, "ai", "part"], ["Integrale", 1200, "ai", "part"], ["Reihen", 90, "ai", "part"],
+            ["Wiederholung", goal.parts[3].estimateMinutes, "default", "review"],
+        ]);
+        assert.equal(r.data.examPlan.used, 1);
+        const sessions = await sql("SELECT count(*)::int AS n FROM tasks JOIN goal_parts ON goal_parts.id = tasks.goal_part_id WHERE goal_parts.goal_id = $1", [goal.id]);
+        assert.ok(sessions[0].n > 0, "the plan was written");
+        assert.deepEqual(await call("GET", `${S}/goals/${goal.id}`, null, fay.token).then(g => g.data.parts.length), 4);
+    });
+
+    test("checked before the AI: bad input, somebody else's subject, a past date cost nothing", async () => {
+        const gus = await freeUser("examgus");
+        const subject = await subjectOf(gus);
+        const other = await freeUser("examgustwo");
+        const body = { subjectId: subject.id, due: daysFromToday(10), topics: ["A"] };
+        for (const bad of [{ ...body, topics: [] }, { ...body, topics: Array(40).fill("x") }, { ...body, topics: ["x".repeat(201)] }, { ...body, name: " " }]) {
+            assert.equal((await call("POST", "/api/ai/plan-exam", bad, gus.token)).status, 400, JSON.stringify(bad));
+        }
+        assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, due: "2020-01-01" }, gus.token)).data.code, "due_in_past");
+        assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, due: "morgen" }, gus.token)).status, 400);
+        assert.equal((await call("POST", "/api/ai/plan-exam", body, other.token)).status, 404);
+        assert.equal((await call("GET", "/api/ai/quota", null, gus.token)).data.examPlan.used, 0);
+        assert.equal((await call("GET", "/api/ai/quota", null, other.token)).data.examPlan.used, 0);
+    });
+
+    test("the sheet's choices are kept: mode, time, study window, shape, no review; 39 topics fit", async () => {
+        const jo = await freeUser("examjo");
+        const subject = await subjectOf(jo);
+        const r = await call("POST", "/api/ai/plan-exam", {
+            subjectId: subject.id, due: daysFromToday(20), topics: ["A"], planMode: "days", dueTime: "09:30",
+            studyFrom: daysFromToday(2), studyTo: daysFromToday(15), shape: "star", review: false,
+        }, jo.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.equal(r.data.planned, true);
+        const g = r.data.goal;
+        assert.deepEqual([g.planMode, g.dueTime, g.studyFrom, g.studyTo, g.shape], ["days", "09:30", daysFromToday(2), daysFromToday(15), "star"]);
+        assert.equal(g.parts.some(p => p.role === "review"), false);
+        const bad = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["A"], dueTime: "25:00" }, jo.token);
+        assert.equal(bad.status, 400);
+        assert.equal((await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: ["A"], review: "no" }, jo.token)).status, 400);
+        const many = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, due: daysFromToday(20), topics: Array.from({ length: 39 }, (_, i) => `T${i}`), name: "Viele" }, jo.token);
+        assert.equal(many.status, 201, JSON.stringify(many.data));
+        assert.equal(many.data.goal.parts.at(-1).role, "review");
+    });
+
+    test("a failed AI answer gives the plan back; the fourth of the month is refused", async () => {
+        const hal = await freeUser("examhal");
+        const subject = await subjectOf(hal);
+        const body = { subjectId: subject.id, due: daysFromToday(10), topics: ["A"] };
+        const failed = await call("POST", "/api/ai/plan-exam", { ...body, topics: ["AI_FAIL"] }, hal.token);
+        assert.equal(failed.status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, hal.token)).data.examPlan.used, 0);
+        for (let i = 0; i < 3; i++) assert.equal((await call("POST", "/api/ai/plan-exam", { ...body, name: `E${i}` }, hal.token)).status, 201);
+        const fourth = await call("POST", "/api/ai/plan-exam", { ...body, name: "E4" }, hal.token);
+        assert.equal(fourth.status, 429);
+        assert.deepEqual([fourth.data.code, fourth.data.kind, fourth.data.period, fourth.data.max], ["QUOTA_REACHED", "examPlan", "month", 3]);
+    });
+
+    test("Pro: ten a day; an exam period stands in for the date", async () => {
+        const ida = await member("examida");
+        assert.deepEqual((await call("GET", "/api/ai/quota", null, ida.token)).data.examPlan.max, 10);
+        const subject = await subjectOf(ida);
+        const period = (await call("POST", `${S}/exam-periods`, { name: "Winter", startsOn: daysFromToday(30), endsOn: daysFromToday(40) }, ida.token)).data;
+        const r = await call("POST", "/api/ai/plan-exam", { subjectId: subject.id, examPeriodId: period.id, topics: ["Lineare Algebra"], name: "LA" }, ida.token);
+        assert.equal(r.status, 201, JSON.stringify(r.data));
+        assert.deepEqual([r.data.goal.name, r.data.goal.due, r.data.goal.examPeriodId], ["LA", daysFromToday(30), period.id]);
+        assert.deepEqual([r.data.examPlan.used, r.data.examPlan.period], [1, "day"]);
+    });
+
+    test("shorten: only when the plan doesn't fit, a proposal for the goal's own parts, nothing written", async () => {
+        const kim = await freeUser("shortenkim");
+        const subject = await subjectOf(kim);
+        const newGoal = async (name, minutes) => (await call("POST", `${S}/goals`, {
+            subjectId: subject.id, name, kind: "exam", due: daysFromToday(3), planMode: "days",
+            parts: minutes.map((estimateMinutes, i) => ({ name: `T${i}`, estimateMinutes })),
+        }, kim.token)).data;
+        const small = await newGoal("Klein", [30]);
+        assert.equal((await call("POST", `/api/ai/goals/${small.id}/shorten`, null, kim.token)).data.code, "FITS");
+        await call("DELETE", `${S}/goals/${small.id}`, null, kim.token);
+
+        const big = await newGoal("Analysis", [1200, 600]);
+        const [a, b] = big.parts;
+        // the fake AI answers for these ids (AI_FAKE "shorten-plan")
+        await sql("UPDATE goal_parts SET id = 2000000001 WHERE id = $1", [a.id]);
+        await sql("UPDATE goal_parts SET id = 2000000002 WHERE id = $1", [b.id]);
+        const preview = (await call("GET", `${S}/plan`, null, kim.token)).data;
+        assert.ok(preview.shortfall[big.id] > 0);
+
+        const other = await freeUser("shortenkimtwo");
+        assert.equal((await call("POST", `/api/ai/goals/${big.id}/shorten`, null, other.token)).status, 404);
+        assert.equal((await call("POST", "/api/ai/goals/x/shorten", null, kim.token)).status, 404);
+
+        const r = await call("POST", `/api/ai/goals/${big.id}/shorten`, null, kim.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.proposal.shortfall, preview.shortfall[big.id]);
+        assert.deepEqual(r.data.proposal.parts.map(p => [p.id, p.newEstimateMinutes]), [[2000000001, 300], [2000000002, 15]]);
+        assert.equal(r.data.examPlan.used, 1);
+        const parts = await sql("SELECT estimate_minutes FROM goal_parts WHERE id IN (2000000001, 2000000002) ORDER BY id");
+        assert.deepEqual(parts.map(p => p.estimate_minutes), [1200, 600], "nothing written");
+
+        // the AI failing gives the use back
+        await call("PATCH", `${S}/goals/${big.id}`, { name: "AI_FAIL" }, kim.token);
+        assert.equal((await call("POST", `/api/ai/goals/${big.id}/shorten`, null, kim.token)).status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, kim.token)).data.examPlan.used, 1);
+    });
+});
+
 describe("AI features are for Pro (and admins), not for testers", () => {
     const plan = async (name, { pro, tester = false, admin = false }) => {
         const user = await member(name, { pro, admin });
@@ -5560,6 +5872,27 @@ describe("AI scan: a document, photos or a note into a plan, notes and entries",
         for (const body of bad) assert.equal((await call("POST", "/api/ai/scan", body, mo.token)).status, 400, JSON.stringify(body).slice(0, 80));
         assert.equal((await call("GET", "/api/ai/quota", null, mo.token)).data.scan.used, 0);
         assert.equal((await call("POST", "/api/ai/scan", { wants: ["notes"], source: { kind: "images", images: [{ data: PNG }] } }, mo.token)).status, 200);
+    });
+
+    test("a syllabus: for a free account too, on the exam-plan allowance, alone, given back when it fails", async () => {
+        const fin = await member("syllfin", { pro: false });
+        await sql("UPDATE users SET is_tester = true WHERE id = $1", [fin.id]);
+        const body = { wants: ["syllabus"], source: { kind: "images", images: [{ data: PNG }] } };
+        const r = await call("POST", "/api/ai/scan", body, fin.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.deepEqual(r.data.result, { subjects: [{ name: "Mathe", topics: ["Integrale", "Reihen"] }, { name: "Bio", topics: ["Zellatmung"] }] });
+        assert.deepEqual([r.data.examPlan.used, r.data.examPlan.max, r.data.examPlan.period], [1, 3, "month"]);
+        // the other wants stay Pro, and the syllabus isn't mixed with them
+        assert.equal((await call("POST", "/api/ai/scan", { ...body, wants: ["notes"] }, fin.token)).data.code, "PRO_REQUIRED");
+        assert.equal((await call("POST", "/api/ai/scan", { ...body, wants: ["syllabus", "notes"] }, fin.token)).status, 400);
+        const failed = await call("POST", "/api/ai/scan", { wants: ["syllabus"], source: { kind: "text", text: "AI_FAIL" } }, fin.token);
+        assert.equal(failed.status, 502);
+        assert.equal((await call("GET", "/api/ai/quota", null, fin.token)).data.examPlan.used, 1);
+        for (let i = 0; i < 2; i++) assert.equal((await call("POST", "/api/ai/scan", body, fin.token)).status, 200);
+        const fourth = await call("POST", "/api/ai/scan", body, fin.token);
+        assert.equal(fourth.status, 429);
+        assert.deepEqual([fourth.data.code, fourth.data.kind], ["QUOTA_REACHED", "examPlan"]);
+        assert.equal((await call("GET", "/api/ai/quota", null, fin.token)).data.scan.used, 0, "not the Pro scan");
     });
 
     test("a failed scan gives the day's scan back", async () => {
@@ -5777,5 +6110,98 @@ describe("Untis: the timetable in the calendar", () => {
         assert.equal((await call("GET", "/api/untis", null, uma.token)).status, 403);
         const vic = await member("untisvic");
         assert.equal((await call("GET", "/api/untis/lessons?from=2026-01-01&to=2026-12-31", null, vic.token)).status, 400);
+    });
+});
+
+describe("iCal: the course timetable (university mode)", () => {
+    const today = iso(new Date());
+    // calendar.test reaches the fake WebUntis (ICAL_TEST_BASE); every other host is fetched for real, guarded
+    const LINK = "https://calendar.test/WebUntis/Ical.do?key=abc";
+    const lessonsOf = (who, from = today, to = today) => call("GET", `/api/ical/lessons?from=${from}&to=${to}`, null, who.token);
+    // a link sealed as the server does it (the server's UNTIS_SECRET, set in before())
+    const seal = (url) => {
+        process.env.UNTIS_SECRET = "a-test-secret-for-untis-that-is-long-enough";
+        return createRequire(import.meta.url)("../../utils/untis.js").seal(url);
+    };
+
+    test("a link is fetched once and stored; the lessons show in the account's own days, only to it", async () => {
+        const ina = await member("icalina");
+        assert.deepEqual((await call("GET", "/api/ical", null, ina.token)).data, { available: true, connected: false });
+        const r = await call("PUT", "/api/ical", { url: LINK.replace("https://", "webcal://") }, ina.token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.connected, true);
+        assert.equal(r.data.host, "calendar.test");
+        assert.ok(r.data.lastSyncedAt);
+        assert.equal(r.data.lastError, null);
+        const lessons = (await lessonsOf(ina)).data.lessons;
+        assert.deepEqual(lessons.map(l => [l.subject, l.start, l.end, l.room]), [["Biologie", "10:00", "10:45", "Lab"]]);
+        // the link is stored sealed, never as written
+        const [stored] = await sql("SELECT url FROM ical_feeds WHERE user_id = $1", [ina.id]);
+        assert.ok(!stored.url.includes("calendar.test"));
+        const [row] = await sql("SELECT uid, title FROM ical_lessons WHERE user_id = $1", [ina.id]);
+        assert.deepEqual(row, { uid: "x1", title: "Biologie" });
+        const ivo = await member("icalivo");
+        assert.deepEqual((await lessonsOf(ivo)).data.lessons, []);
+        assert.equal((await call("POST", "/api/ical/sync", null, ivo.token)).status, 404);
+    });
+
+    test("bad, private and failing links are refused, nothing stored", async () => {
+        const ida = await member("icalida");
+        for (const url of ["http://calendar.test/x.ics", "ftp://calendar.test/x", `https://calendar.test/${"a".repeat(2000)}`, "", 5]) {
+            const r = await call("PUT", "/api/ical", { url }, ida.token);
+            assert.equal(r.status, 400, String(url).slice(0, 30));
+            assert.equal(r.data.field, "url");
+        }
+        for (const url of ["https://localhost/x.ics", "https://127.0.0.1/x.ics", "https://[::ffff:7f00:1]/x.ics", "https://10.0.0.1/x.ics"]) {
+            const r = await call("PUT", "/api/ical", { url }, ida.token);
+            assert.equal(r.status, 400, url);
+            assert.equal(r.data.code, "ICAL_BLOCKED", url);
+        }
+        const wrong = await call("PUT", "/api/ical", { url: "https://calendar.test/WebUntis/Ical.do?key=nope" }, ida.token);
+        assert.equal(wrong.status, 502);
+        assert.equal(wrong.data.code, "ICAL_UNREACHABLE");
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_feeds WHERE user_id = $1", [ida.id]))[0].n, 0);
+        assert.equal((await call("GET", "/api/ical/lessons?from=2026-01-01&to=2026-06-01", null, ida.token)).status, 400);
+        assert.equal((await call("GET", "/api/ical/lessons?from=2026-02-30&to=2026-03-01", null, ida.token)).status, 400);
+    });
+
+    test("a sync replaces every lesson; a failing one keeps them and notes the error", async () => {
+        const ilse = await member("icalilse");
+        await call("PUT", "/api/ical", { url: LINK }, ilse.token);
+        await sql(`INSERT INTO ical_lessons (user_id, uid, starts_at, ends_at, title) VALUES ($1, 'gone', now(), now() + interval '1 hour', 'Alt')`, [ilse.id]);
+        // within a minute: nothing fetched
+        await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_lessons WHERE user_id = $1", [ilse.id]))[0].n, 2);
+        await sql("UPDATE ical_feeds SET last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        const synced = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(synced.status, 200);
+        assert.deepEqual((await sql("SELECT uid FROM ical_lessons WHERE user_id = $1", [ilse.id])).map(r => r.uid), ["x1"]);
+        await sql("UPDATE ical_feeds SET url = $2, last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id, seal("https://calendar.test/WebUntis/Ical.do?key=nope")]);
+        const failed = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(failed.status, 200);
+        assert.equal(failed.data.lastError, "ICAL_UNREACHABLE");
+        assert.equal((await lessonsOf(ilse)).data.lessons.length, 1);
+        // sealed with another key (UNTIS_SECRET changed): said, not a server error; the lessons stay
+        await sql("UPDATE ical_feeds SET url = 'AAAA:BBBB:CCCC', last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        const unreadable = await call("GET", "/api/ical", null, ilse.token);
+        assert.equal(unreadable.status, 200);
+        assert.equal(unreadable.data.host, null);
+        assert.equal(unreadable.data.lastError, "ICAL_UNAVAILABLE");
+        const resynced = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(resynced.status, 200);
+        assert.equal(resynced.data.lastError, "ICAL_UNAVAILABLE");
+        assert.equal((await lessonsOf(ilse)).data.lessons.length, 1);
+    });
+
+    test("removing deletes the link and every lesson; without app access there is nothing", async () => {
+        const iris = await member("icaliris");
+        await call("PUT", "/api/ical", { url: LINK }, iris.token);
+        assert.equal((await call("DELETE", "/api/ical", null, iris.token)).status, 204);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_feeds WHERE user_id = $1", [iris.id]))[0].n, 0);
+        assert.equal((await sql("SELECT count(*)::int AS n FROM ical_lessons WHERE user_id = $1", [iris.id]))[0].n, 0);
+        assert.deepEqual((await call("GET", "/api/ical", null, iris.token)).data, { available: true, connected: false });
+        const ian = await member("icalian", { pro: false });
+        assert.equal((await call("GET", "/api/ical", null, ian.token)).status, 403);
+        assert.equal((await call("PUT", "/api/ical", { url: LINK }, ian.token)).status, 403);
     });
 });

@@ -95,3 +95,67 @@ test("forgetOldDays removes old assistant_usage rows and keeps recent ones", { s
     await quota.forgetOldDays(db);
     assert.equal((await db.query("SELECT 1 FROM assistant_usage WHERE user_id = $1", [uid])).rowCount, 1);
 });
+
+// "Plan an exam" (kind exam_plan): free accounts 3 a calendar month, Pro 10 a day
+test("free: three exam plans a month, counted over the month's days", { skip: NO_DB }, async () => {
+    const free = { is_pro: false };
+    const first = await quota.takeExamPlan(db, free, uid);
+    assert.deepEqual([first.ok, first.used, first.max, first.period], [true, 1, 3, "month"]);
+    assert.ok(new Date(first.resetsAt) > new Date());
+    // an earlier day of this month (when today isn't the 1st) counts too
+    const { rows: [{ earlier }] } = await db.query("SELECT CASE WHEN extract(day FROM $1::date) > 1 THEN $1::date - 1 ELSE $1::date END AS earlier", [first.day]);
+    if (earlier.getTime() !== first.day.getTime()) {
+        await db.query("INSERT INTO daily_quota (user_id, day, kind, used) VALUES ($1, $2, 'exam_plan', 1)", [uid, earlier]);
+    } else {
+        await quota.takeExamPlan(db, free, uid);
+    }
+    assert.equal((await quota.takeExamPlan(db, free, uid)).used, 3);
+    const over = await quota.takeExamPlan(db, free, uid);
+    assert.deepEqual([over.ok, over.used], [false, 3]);
+    assert.deepEqual(await quota.examPlanStatus(db, free, uid), { used: 3, max: 3, period: "month", resetsAt: over.resetsAt });
+    await quota.giveBack(db, uid, "exam_plan", over.day);
+    assert.equal((await quota.takeExamPlan(db, free, uid)).ok, true);
+});
+
+test("a day of last month doesn't count; two at once can't both get the last one", { skip: NO_DB }, async () => {
+    await db.query("INSERT INTO daily_quota (user_id, day, kind, used) VALUES ($1, (now() - interval '40 days')::date, 'exam_plan', 3)", [uid]);
+    const free = { is_pro: false };
+    await quota.takeExamPlan(db, free, uid);
+    await quota.takeExamPlan(db, free, uid);
+    const pool = new pg.Pool({ user: process.env.DB_USER, password: process.env.DB_PASSWORD, host: process.env.DB_HOST, port: Number(process.env.DB_PORT) || 5432, database: dbName, max: 5 });
+    try {
+        const results = await Promise.all(Array.from({ length: 5 }, () => quota.takeExamPlan(pool, free, uid)));
+        assert.equal(results.filter((r) => r.ok).length, 1);
+    } finally {
+        await pool.end();
+    }
+});
+
+test("a row of a later day this month (time zone changed) counts too", { skip: NO_DB }, async () => {
+    const free = { is_pro: false };
+    const first = await quota.takeExamPlan(db, free, uid);
+    // another day of this month than today, after it when there is one
+    const { rows: [{ other }] } = await db.query(`SELECT CASE WHEN $1::date + 1 < (date_trunc('month', $1::date) + interval '1 month')::date
+        THEN $1::date + 1 ELSE date_trunc('month', $1::date)::date END AS other`, [first.day]);
+    await db.query("INSERT INTO daily_quota (user_id, day, kind, used) VALUES ($1, $2, 'exam_plan', 2)", [uid, other]);
+    const over = await quota.takeExamPlan(db, free, uid);
+    assert.deepEqual([over.ok, over.used], [false, 3]);
+    assert.equal((await quota.examPlanStatus(db, free, uid)).used, 3);
+});
+
+test("Pro: ten exam plans a day", { skip: NO_DB }, async () => {
+    const pro = { is_pro: true };
+    for (let i = 1; i <= 10; i++) assert.equal((await quota.takeExamPlan(db, pro, uid)).ok, true);
+    const over = await quota.takeExamPlan(db, pro, uid);
+    assert.deepEqual([over.ok, over.max, over.period], [false, 10, "day"]);
+    assert.deepEqual(await quota.examPlanStatus(db, pro, uid), { used: 10, max: 10, period: "day", resetsAt: over.resetsAt });
+});
+
+test("forgetOldDays keeps a month of exam plans", { skip: NO_DB }, async () => {
+    await db.query(`INSERT INTO daily_quota (user_id, day, kind, used) VALUES
+        ($1, (now() - interval '20 days')::date, 'exam_plan', 1), ($1, (now() - interval '20 days')::date, 'scan', 1),
+        ($1, (now() - interval '40 days')::date, 'exam_plan', 1)`, [uid]);
+    await quota.forgetOldDays(db);
+    const { rows } = await db.query("SELECT kind, (now()::date - day) AS age FROM daily_quota WHERE user_id = $1", [uid]);
+    assert.deepEqual(rows.map((r) => r.kind), ["exam_plan"]);
+});
