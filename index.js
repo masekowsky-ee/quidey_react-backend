@@ -527,7 +527,7 @@ const accessibleTaskIds = (param) =>
 // with me), shareId (my share of somebody else's task, to leave it) and
 // sharedWith: [{ shareId, status: 'pending' | 'accepted', user }] (everybody it was sent to),
 // and for a planned study session (goal_part_id) of the user's own goal: study_info
-// { goalId, goalName, partName, subjectName, subjectEmoji, subjectColor }, else null.
+// { goalId, goalName, partName, subjectName, subjectEmoji, subjectColor, goalShape, goalDue }, else null.
 // Add conditions with "AND ...".
 const TASK_SELECT = `
     SELECT tasks.id, tasks.name, tasks.due, to_char(tasks.due_time, 'HH24:MI') AS due_time,
@@ -543,7 +543,7 @@ const TASK_SELECT = `
         CASE WHEN study_goal.id IS NULL THEN NULL ELSE json_build_object(
             'goalId', study_goal.id, 'goalName', study_goal.name, 'partName', study_part.name,
             'subjectName', study_subject.name, 'subjectEmoji', study_subject.emoji, 'subjectColor', study_subject.color,
-            'goalShape', study_goal.shape
+            'goalShape', study_goal.shape, 'goalDue', to_char(study_goal.due, 'YYYY-MM-DD')
         ) END AS study_info,
         COALESCE((
             SELECT array_agg(task_groups.group_id ORDER BY task_groups.group_id)
