@@ -45,7 +45,7 @@ test("saveSubscription refuses a call without a valid tier (it would overwrite t
 });
 
 let admin, db, uid, calls;
-const dbName = `quidey_maxbill_${process.pid}`;
+const dbName = `quidey_probill_${process.pid}`;
 const conn = (database) => new pg.Client({
     user: process.env.DB_USER, password: process.env.DB_PASSWORD,
     host: process.env.DB_HOST, port: Number(process.env.DB_PORT) || 5432, database,
@@ -153,6 +153,34 @@ test("a purchase of the old quidey_max still gives Pro and is acknowledged with 
     assert.equal(status.active, true);
     assert.equal(status.subscription.plan, "yearly");
     assert.equal((await user()).max_until, null);
+});
+
+test("a Play plan change or resubscribe (linkedPurchaseToken) marks the old purchase replaced; Pro runs on the new one", { skip: NO_DB }, async () => {
+    billing._deps.playAnswers.set("tok_pro_000002", playPurchase("quidey_pro", { lineItems: [{ productId: "quidey_pro", expiryTime: new Date(Date.now() + 5 * DAY).toISOString(), offerDetails: { basePlanId: "monthly" }, autoRenewingPlan: { autoRenewEnabled: true } }] }));
+    await billing.savePlayPurchase(db, "tok_pro_000002", uid);
+    billing._deps.playAnswers.set("tok_pro_000003", playPurchase("quidey_pro", { linkedPurchaseToken: "tok_pro_000002" }));
+    await billing.savePlayPurchase(db, "tok_pro_000003", uid);
+    assert.equal((await row("play", "tok_pro_000002")).status, "replaced");
+    const fresh = await row("play", "tok_pro_000003");
+    assert.equal(fresh.status, "active");
+    assert.equal(fresh.plan, "yearly");
+    assert.equal((await user()).pro_until.getTime(), fresh.current_period_end.getTime());
+    const status = await billing.proStatus(db, uid);
+    assert.equal(status.active, true);
+    assert.equal(status.subscription.plan, "yearly");
+});
+
+test("a Stripe webhook saves what Stripe says now, not the event's stale payload", { skip: NO_DB }, async () => {
+    billing._deps.stripe.__serve(stripeSub("sub_now", "price_pro_y", { cancel_at_period_end: true }));
+    // a late, retried event still describes the subscription before it was cancelled, on the monthly price
+    await webhook("customer.subscription.updated", stripeSub("sub_now", "price_pro_m", { cancel_at_period_end: false }));
+    const saved = await row("stripe", "sub_now");
+    assert.equal(saved.cancel_at_period_end, true);
+    assert.equal(saved.plan, "yearly");
+    // a subscription Stripe no longer knows keeps the payload
+    billing._deps.stripe.subscriptions.retrieve = async () => { throw Object.assign(new Error("gone"), { code: "resource_missing" }); };
+    await webhook("customer.subscription.deleted", stripeSub("sub_gone", "price_pro_m", { status: "canceled" }));
+    assert.equal((await row("stripe", "sub_gone")).status, "canceled");
 });
 
 test("a Stripe checkout sells Pro at the chosen plan's price; a tier in the call changes nothing", { skip: NO_DB }, async () => {

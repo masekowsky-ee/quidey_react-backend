@@ -4,7 +4,7 @@
 // AI_UNAVAILABLE (no ANTHROPIC_API_KEY), AI_REFUSED, AI_TIMEOUT or AI_FAILED (the assistant's loop
 // also AI_TOO_LONG).
 //
-// converse({ system, messages, tools, ... }) is one turn of a tool loop (the Max assistant).
+// converse({ system, messages, tools, ... }) is one turn of a tool loop (the assistant).
 //
 // Tests: AI_FAKE (JSON { [job]: answer }, never in production) answers without the API; an input
 // containing "AI_FAIL" fails, as the real call can. useTestClient(fake) (never in production) puts

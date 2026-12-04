@@ -169,9 +169,12 @@ test("a tester without Pro may use the assistant three times a day, the fourth i
     assert.equal(calls.length, 3);
     const q = await call("GET", "/api/ai/quota", null, users.tessa);
     assert.deepEqual(q.data.assistant, { used: 3, max: 3 });
-    // Max keeps its 20
+    // an old Max gift and a plain Pro both have 20
     const m = await call("GET", "/api/ai/quota", null, users.maxi);
     assert.equal(m.data.assistant.max, 20);
+    const p = await ask(users.pia, "Hi");
+    assert.equal(p.status, 200, JSON.stringify(p.data));
+    assert.deepEqual(p.data.quota.assistant, { used: 1, max: 20 });
 });
 
 test("GET /quota includes the assistant allowance", { skip: NO_DB }, async () => {
