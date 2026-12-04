@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { pageCount, estimateParts, reviewMinutes, askAi, makeAiClient } = require('../../utils/studyEstimate');
+const {
+    pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, paceFactor, withPace, pacedEstimates,
+} = require('../../utils/studyEstimate');
 
 const noHist = { sameSubjectKind: [], sameKind: [], minutesPerPage: [] };
 const est = (over = {}) => estimateParts({
@@ -130,4 +132,40 @@ test('wantsAi: an explicit ai:false wins over aiAuto, ai:true or aiAuto ask (rul
     assert.equal(wantsAi({ ai: true, aiAuto: false }), true);
     assert.equal(wantsAi({ ai: undefined, aiAuto: false }), false);
     assert.equal(wantsAi({ ai: false, aiAuto: false }), false);
+});
+
+test('paceFactor is 1 below 3 samples', () => {
+    assert.equal(paceFactor([]), 1);
+    assert.equal(paceFactor([{ estimate: 60, pace: 1, actual: 120 }, { estimate: 60, pace: 1, actual: 120 }]), 1);
+});
+
+test('paceFactor is the median of actual / raw AI minutes', () => {
+    const s = [{ estimate: 60, pace: 1, actual: 90 }, { estimate: 60, pace: 1, actual: 84 }, { estimate: 100, pace: 1, actual: 140 }];
+    assert.equal(paceFactor(s), 1.4);
+    // an even count keeps the exact mean of the middle two (not rounded to whole numbers)
+    assert.equal(paceFactor([...s, { estimate: 100, pace: 1, actual: 120 }]), 1.4);
+});
+
+test('paceFactor divides out the pace a part was stored with', () => {
+    // stored 84 = raw 60 × 1.4, took 84: raw ratio is 1.4, not 1
+    const s = [1, 2, 3].map(() => ({ estimate: 84, pace: 1.4, actual: 84 }));
+    assert.equal(paceFactor(s), 1.4);
+});
+
+test('paceFactor clamps to 0.5..2.5, and one wild sample barely moves it', () => {
+    assert.equal(paceFactor([1, 2, 3].map(() => ({ estimate: 30, pace: 1, actual: 1200 }))), 2.5);
+    assert.equal(paceFactor([1, 2, 3].map(() => ({ estimate: 600, pace: 1, actual: 15 }))), 0.5);
+    const wild = [{ estimate: 30, pace: 1, actual: 1200 }, ...[1, 2, 3].map(() => ({ estimate: 60, pace: 1, actual: 66 }))];
+    assert.equal(paceFactor(wild), 1.1);
+});
+
+test('withPace scales and clamps', () => {
+    assert.equal(withPace(60, 1.4), 84);
+    assert.equal(withPace(1000, 2), 1200);
+    assert.equal(withPace(20, 0.5), 15);
+});
+
+test('pacedEstimates scales only the AI estimates', () => {
+    const e = [{ minutes: 100, source: 'ai' }, { minutes: 100, source: 'history' }, { minutes: 20, source: 'pages' }];
+    assert.deepEqual(pacedEstimates(e, 1.4), [{ minutes: 140, source: 'ai' }, { minutes: 100, source: 'history' }, { minutes: 20, source: 'pages' }]);
 });

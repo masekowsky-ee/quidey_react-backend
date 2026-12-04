@@ -1,4 +1,5 @@
-// Study goals: minute estimates per part (history -> pages -> AI -> defaults) and the Claude call.
+// Study goals: minute estimates per part (history -> pages -> AI -> defaults), the user's pace and the
+// Claude call.
 // Pure except makeAiClient (reads env). askAi takes the client by injection.
 
 const MIN = 15;
@@ -9,12 +10,36 @@ const MAX_PARTS = 40;
 
 const clamp = (n) => Math.min(MAX, Math.max(MIN, Math.round(n)));
 
-function median(values) {
+// round: whole minutes (an even count's middle two are averaged and rounded); false keeps ratios exact
+function median(values, round = true) {
     const v = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
     if (!v.length) return null;
     const mid = v.length >> 1;
-    return v.length % 2 ? v[mid] : Math.round((v[mid - 1] + v[mid]) / 2);
+    if (v.length % 2) return v[mid];
+    const mean = (v[mid - 1] + v[mid]) / 2;
+    return round ? Math.round(mean) : mean;
 }
+
+const PACE_MIN = 0.5;
+const PACE_MAX = 2.5;
+
+// How much longer (> 1) or shorter this user really takes than the AI says: the median of actual
+// minutes / the raw AI estimate over finished AI-estimated parts. A part stored `estimate` minutes at
+// `pace`, so the AI said estimate / pace. 1 below MIN_SAMPLES; 0.5..2.5, 2 decimals.
+function paceFactor(samples) {
+    const ratios = (samples || [])
+        .filter((s) => s && s.estimate > 0 && s.pace > 0 && s.actual > 0)
+        .map((s) => s.actual / (s.estimate / s.pace));
+    if (ratios.length < MIN_SAMPLES) return 1;
+    const m = median(ratios, false);
+    return Math.round(Math.min(PACE_MAX, Math.max(PACE_MIN, m)) * 100) / 100;
+}
+
+const withPace = (minutes, pace) => clamp(minutes * pace);
+
+// the AI's estimates at the user's pace; the others stay as they are
+const pacedEstimates = (estimates, pace) =>
+    estimates.map((e) => (e.source === 'ai' ? { ...e, minutes: withPace(e.minutes, pace) } : e));
 
 const RANGE = /(?:\bpp?\.|\bS\.|\bSeiten\b|\bpages?\b)\s*(\d+)\s*(?:[-–—]|\bbis\b|\bto\b)\s*(\d+)/i;
 
@@ -138,4 +163,7 @@ function wantsAi({ ai, aiAuto }) {
     return ai === true || !!aiAuto;
 }
 
-module.exports = { pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS };
+module.exports = {
+    pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS,
+    paceFactor, withPace, pacedEstimates,
+};
