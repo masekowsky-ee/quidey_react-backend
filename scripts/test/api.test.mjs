@@ -6205,3 +6205,29 @@ describe("iCal: the course timetable (university mode)", () => {
         assert.equal((await call("PUT", "/api/ical", { url: LINK }, ian.token)).status, 403);
     });
 });
+
+describe("AI estimates follow the user's pace (finished AI parts: actual / what the AI said)", () => {
+    const S = "/api/tester/study";
+    let count = 0;
+    // three finished parts on an old goal: stored `estimate` at `pace`, really took `actual`
+    const seed = async (user, source, { estimate = 60, actual = 84, pace = 1 } = {}) => {
+        const subject = (await call("POST", `${S}/subjects`, { name: `Pace ${++count}` }, user.token)).data;
+        const goalId = (await sql(
+            `INSERT INTO goals (user_id, subject_id, kind, name, due, status, estimate_pace) VALUES ($1, $2, 'exam', 'Alt', $3, 'done', $4) RETURNING id`,
+            [user.id, subject.id, daysFromToday(-30), pace]))[0].id;
+        for (let i = 0; i < 3; i++) {
+            await sql(`INSERT INTO goal_parts (goal_id, name, position, estimate_minutes, estimate_source, done_at, actual_minutes)
+                VALUES ($1, $2, $3, $4, $5, now(), $6)`, [goalId, `Teil ${i}`, i, estimate, source, actual]);
+        }
+        return subject;
+    };
+    const paceOf = async (goalId) => (await sql("SELECT estimate_pace FROM goals WHERE id = $1", [goalId]))[0].estimate_pace;
+
+    test("goals made before the pace existed count as pace 1", async () => {
+        const old = await member("paceold");
+        const subject = (await call("POST", `${S}/subjects`, { name: "Alt" }, old.token)).data;
+        const id = (await sql("INSERT INTO goals (user_id, subject_id, kind, name, due) VALUES ($1, $2, 'exam', 'Alt', $3) RETURNING id",
+            [old.id, subject.id, daysFromToday(5)]))[0].id;
+        assert.equal(await paceOf(id), 1);
+    });
+});
