@@ -35,4 +35,38 @@ function weightedAverage(subjects) {
     return { points: credits ? counted.reduce((sum, s) => sum + s.credits * s.points, 0) / credits : null, credits };
 }
 
-module.exports = { SCALES, toPoints, fromPoints, average, weightedAverage };
+// A subject's grade: the written mean and the oral mean weighted by the written share (percent);
+// with only one of them, that one. Points in, points out, null without grades.
+function finalGrade(written, oral, writtenShare) {
+    if (written == null) return oral;
+    if (oral == null) return written;
+    return (written * writtenShare + oral * (100 - writtenShare)) / 100;
+}
+
+// Every grade of an account by subject, in points: exam goals and written grades are written, every
+// other finished goal and oral grades oral. -> Map(subjectId -> { written: [points], oral: [points] })
+async function loadGradePoints(db, userId) {
+    const rows = (await db.query(
+        `SELECT subject_id, (kind = 'exam') AS written, grade::float8 AS grade FROM goals
+            WHERE user_id = $1 AND status = 'done' AND grade IS NOT NULL
+        UNION ALL
+        SELECT subject_id, (kind = 'written'), grade::float8 FROM grades WHERE user_id = $1`, [userId]
+    )).rows;
+    const bySubject = new Map();
+    for (const row of rows) {
+        const entry = bySubject.get(row.subject_id) ?? { written: [], oral: [] };
+        entry[row.written ? 'written' : 'oral'].push(row.grade);
+        bySubject.set(row.subject_id, entry);
+    }
+    return bySubject;
+}
+
+// One subject's means in points: { written, oral, final, writtenCount, oralCount }
+function subjectGrade(points, writtenShare) {
+    const { written: w = [], oral: o = [] } = points ?? {};
+    const written = average(w);
+    const oral = average(o);
+    return { written, oral, final: finalGrade(written, oral, writtenShare), writtenCount: w.length, oralCount: o.length };
+}
+
+module.exports = { SCALES, toPoints, fromPoints, average, weightedAverage, finalGrade, loadGradePoints, subjectGrade };

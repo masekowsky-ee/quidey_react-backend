@@ -5358,6 +5358,70 @@ describe("Lernen as school life: grades and averages", () => {
         assert.deepEqual((await t.subjects())[0].other, { avg: 13, n: 1 });
     });
 
+    test("grades without a goal: written / oral, own list, validation, in the subject's means", async () => {
+        const t = await setup("gradegil");
+        const tok = t.user.token;
+        const G = `${S}/grades`;
+        const made = await call("POST", G, { subjectId: t.subject.id, name: "Mündlich 1. Halbjahr", kind: "oral", grade: 9, day: daysFromToday(-3) }, tok);
+        assert.equal(made.status, 201, JSON.stringify(made.data));
+        assert.deepEqual(Object.keys(made.data).sort(), ["day", "grade", "id", "kind", "name", "subjectId"]);
+        assert.equal(made.data.grade, 9);
+        for (const bad of [{ kind: "sung" }, { grade: 16 }, { grade: "9" }, { name: "" }, { day: "2026-02-30" }]) {
+            const r = await call("POST", G, { subjectId: t.subject.id, name: "x", kind: "oral", grade: 9, day: daysFromToday(0), ...bad }, tok);
+            assert.equal(r.status, 400, JSON.stringify(bad));
+        }
+        const quiz = await call("POST", G, { subjectId: t.subject.id, name: "Test", kind: "written", grade: 13, day: daysFromToday(-1) }, tok);
+        const exam = await t.make("exam", "K1");
+        await t.done(exam);
+        await t.grade(exam, 11);
+        let [subject] = await t.subjects();
+        assert.deepEqual(subject.exam, { avg: 12, n: 2 });
+        assert.deepEqual(subject.other, { avg: 9, n: 1 });
+        assert.deepEqual(subject.final, { avg: 10.5 });
+        assert.equal(subject.writtenShare, 50);
+
+        // the account's share, then the subject's own
+        assert.equal((await call("PUT", `${S}/settings`, { gradeWrittenWeight: 101 }, tok)).status, 400);
+        assert.equal((await call("PUT", `${S}/settings`, { gradeWrittenWeight: 75 }, tok)).data.gradeWrittenWeight, 75);
+        assert.deepEqual((await t.subjects())[0].final, { avg: 11.25 });
+        const own = await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: 0 }, tok);
+        assert.equal(own.data.writtenWeight, 0);
+        [subject] = await t.subjects();
+        assert.deepEqual(subject.final, { avg: 9 });
+        assert.equal(subject.writtenShare, 0);
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: 50.5 }, tok)).status, 400);
+        assert.equal((await call("PATCH", `${S}/subjects/${t.subject.id}`, { writtenWeight: null }, tok)).data.writtenWeight, null);
+
+        // marks: answered in the account's scale
+        await call("PUT", `${S}/settings`, { gradeScale: "marks" }, tok);
+        const list = (await call("GET", `${G}?subject=${t.subject.id}`, null, tok)).data;
+        assert.deepEqual(list.map((g) => [g.name, g.grade]), [["Test", 1.3], ["Mündlich 1. Halbjahr", 2.7]]);
+        const edited = await call("PATCH", `${G}/${quiz.data.id}`, { grade: 2, name: "Test 1" }, tok);
+        assert.equal(edited.data.grade, 2);
+        assert.equal(edited.data.name, "Test 1");
+
+        const other = await member("gradegunda");
+        assert.equal((await call("GET", G, null, other.token)).data.length, 0);
+        assert.equal((await call("PATCH", `${G}/${quiz.data.id}`, { grade: 1 }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${G}/${quiz.data.id}`, null, other.token)).status, 404);
+        assert.equal((await call("POST", G, { subjectId: t.subject.id, name: "x", kind: "oral", grade: 1, day: daysFromToday(0) }, other.token)).status, 404);
+        assert.equal((await call("DELETE", `${G}/${quiz.data.id}`, null, tok)).status, 200);
+        assert.equal((await call("GET", G, null, tok)).data.length, 1);
+    });
+
+    test("status lists goals whose day is over in the last two weeks and that are still open", async () => {
+        const t = await setup("gradeelli");
+        const recent = await t.make("exam", "Vorbei");
+        const old = await t.make("exam", "Lange her");
+        const finished = await t.make("exam", "Fertig");
+        await t.make("exam", "Kommt noch");
+        await sql("UPDATE goals SET due = $2 WHERE id = $1", [recent.id, daysFromToday(-1)]);
+        await sql("UPDATE goals SET due = $2 WHERE id = $1", [old.id, daysFromToday(-20)]);
+        await sql("UPDATE goals SET due = $2, status = 'done' WHERE id = $1", [finished.id, daysFromToday(-2)]);
+        const { ended } = (await call("GET", `${S}/status`, null, t.user.token)).data;
+        assert.deepEqual(ended, [{ goalId: recent.id, name: "Vorbei", kind: "exam", due: daysFromToday(-1), subjectName: "Mathe" }]);
+    });
+
     test("study mode: school by default, university round-trips, bad values are refused, a PUT without it keeps it", async () => {
         const t = await setup("modemia");
         assert.equal((await call("GET", `${S}/settings`, null, t.user.token)).data.studyMode, "school");

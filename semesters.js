@@ -7,7 +7,7 @@
 //   POST /  PATCH /:id  DELETE /:id
 
 const express = require('express');
-const { fromPoints, weightedAverage } = require('./utils/grades');
+const { fromPoints, weightedAverage, loadGradePoints, subjectGrade } = require('./utils/grades');
 
 const MAX_SEMESTERS = 40;
 const NAME_MAX = 60;
@@ -59,14 +59,16 @@ function semesters({ pool }) {
         const rows = (await pool.query(
             `SELECT ${COLUMNS} FROM semesters WHERE user_id = $1 ORDER BY archived, starts_on DESC NULLS LAST, id DESC`, [userId]
         )).rows;
-        // a subject's grade: the mean of all its graded goals
+        // a subject's grade: its written and oral means by its written share (utils/grades.js)
         const subjects = (await pool.query(
-            `SELECT credits::float8 AS credits, (SELECT avg(grade)::float8 FROM goals
-                WHERE goals.subject_id = subjects.id AND goals.status = 'done' AND goals.grade IS NOT NULL) AS points
-            FROM subjects WHERE user_id = $1 AND credits IS NOT NULL`, [userId]
+            'SELECT id, credits::float8 AS credits, written_weight FROM subjects WHERE user_id = $1 AND credits IS NOT NULL', [userId]
         )).rows;
-        const scale = (await pool.query('SELECT grade_scale FROM users WHERE id = $1', [userId])).rows[0]?.grade_scale ?? 'points';
-        const { points, credits } = weightedAverage(subjects);
+        const user = (await pool.query('SELECT grade_scale, grade_written_weight FROM users WHERE id = $1', [userId])).rows[0];
+        const scale = user?.grade_scale ?? 'points';
+        const graded = await loadGradePoints(pool, userId);
+        const { points, credits } = weightedAverage(subjects.map((s) => ({
+            credits: s.credits, points: subjectGrade(graded.get(s.id), s.written_weight ?? user?.grade_written_weight ?? 50).final,
+        })));
         res.json({ semesters: rows.map(view), average: { grade: points == null ? null : fromPoints(points, scale), credits } });
     });
 

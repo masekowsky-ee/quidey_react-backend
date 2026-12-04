@@ -12,7 +12,7 @@ const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
 const { STUDY_MODES } = require('./utils/studyMode');
 const { insertSubject } = require('./utils/subjects');
-const { SCALES, toPoints, fromPoints, average } = require('./utils/grades');
+const { SCALES, toPoints, fromPoints, loadGradePoints, subjectGrade } = require('./utils/grades');
 const { refuseOverLimit, limitReached } = require('./utils/limits');
 const {
     getClock, loadSessions, loadGoals, goalView, goalProgress, loadPlanInput, statusOf, inputHash, ACTIVE_GOAL_SQL, isEnded,
@@ -31,6 +31,9 @@ const KINDS = ['exam', 'assignment', 'presentation', 'other'];
 const MODES = ['slots', 'days', 'none'];
 const EVENT_MINUTES = 60;
 const STATUSES = ['active', 'done', 'archived'];
+const GRADE_KINDS = ['written', 'oral'];
+// the written share of a subject's grade in percent
+const cleanWeight = (value) => (Number.isInteger(value) && value >= 0 && value <= 100 ? value : null);
 const MAX_PARTS = 40;
 const ESTIMATE_SOURCES = ['history', 'pages', 'ai', 'default', 'manual'];
 
@@ -225,6 +228,8 @@ module.exports = ({ pool, realtime, loadTask }) => {
         untisName: row.untis_name ?? null,
         semesterId: row.semester_id ?? null,
         credits: row.credits == null ? null : Number(row.credits),
+        // its own written share in percent, null = the account's
+        writtenWeight: row.written_weight ?? null,
     });
 
     // Runs fn(client) in one transaction. fn may throw a Rollback to undo everything and return its value.
@@ -276,22 +281,26 @@ module.exports = ({ pool, realtime, loadTask }) => {
         const clock = await getClock(pool, userId);
         // sorted by due; a goal whose day is over has ended (ruling 29)
         const goals = (await loadGoals(pool, userId)).filter((g) => g.goal.status === 'active' && !isEnded(g.goal, clock.today));
-        // grades: one mean of the exams' points and one of all other work's, shown in the account's scale
-        const scale = await scaleOf(userId);
-        const graded = (await pool.query(
-            "SELECT subject_id, (kind = 'exam') AS exam, grade::float8 AS grade FROM goals WHERE user_id = $1 AND status = 'done' AND grade IS NOT NULL", [userId]
-        )).rows;
-        const averageOf = (subjectId, exam) => {
-            const points = graded.filter((g) => g.subject_id === subjectId && g.exam === exam).map((g) => g.grade);
-            const mean = average(points);
-            return { avg: mean == null ? null : fromPoints(mean, scale), n: points.length };
-        };
+        // grades: the written mean (exams + written grades), the oral mean (all other work + oral grades) and
+        // the subject's grade, those two by its written share; shown in the account's scale. (exam / other
+        // keep their old names for older apps.)
+        const { grade_scale: scale, grade_written_weight: accountWeight } = (await pool.query(
+            'SELECT grade_scale, grade_written_weight FROM users WHERE id = $1', [userId]
+        )).rows[0];
+        const points = await loadGradePoints(pool, userId);
+        const inScale = (value) => (value == null ? null : fromPoints(value, scale));
         res.json(subjects.map((s) => {
             const next = goals.find((g) => g.goal.subjectId === s.id);
+            const share = s.written_weight ?? accountWeight;
+            const grade = subjectGrade(points.get(s.id), share);
             return { ...subjectView(s, next ? {
                 id: next.goal.id, name: next.goal.name, kind: next.goal.kind, due: next.goal.due, shape: next.goal.shape, planMode: next.goal.planMode,
                 ...goalProgress(next, clock),
-            } : null), lastActivityAt: s.activity_at ?? s.created_at, exam: averageOf(s.id, true), other: averageOf(s.id, false) };
+            } : null), lastActivityAt: s.activity_at ?? s.created_at,
+            exam: { avg: inScale(grade.written), n: grade.writtenCount },
+            other: { avg: inScale(grade.oral), n: grade.oralCount },
+            final: { avg: inScale(grade.final) },
+            writtenShare: share };
         }));
     });
 
@@ -325,6 +334,11 @@ module.exports = ({ pool, realtime, loadTask }) => {
             const ok = body.credits === null || (typeof body.credits === 'number' && body.credits >= 0 && body.credits <= 60);
             if (!ok) return { field: 'credits' };
             out.credits = body.credits === null ? null : Math.round(body.credits * 10) / 10;
+        }
+        if (body.writtenWeight !== undefined) {
+            const weight = body.writtenWeight === null ? null : cleanWeight(body.writtenWeight);
+            if (weight === null && body.writtenWeight !== null) return { field: 'writtenWeight' };
+            out.written_weight = weight;
         }
         return { values: out };
     }
@@ -888,6 +902,94 @@ module.exports = ({ pool, realtime, loadTask }) => {
         res.json((await goalDetail(userId, goalId)).parts);
     });
 
+    // ---------- grades without a goal (oral grades, quizzes, homework checks) ----------
+    // { id, subjectId, name, kind: written | oral, grade (account's scale), day }
+    const gradeView = (row, scale) => ({
+        id: row.id, subjectId: row.subject_id, name: row.name, kind: row.kind, grade: fromPoints(Number(row.grade), scale), day: row.day,
+    });
+    const GRADE_COLUMNS = `id, subject_id, name, kind, grade, to_char(day, 'YYYY-MM-DD') AS day`;
+
+    // body -> { values } in points, or { field } that is wrong; partial: only the fields sent
+    async function cleanGrade(userId, body, partial) {
+        const out = {};
+        if (!partial || body.subjectId !== undefined) {
+            const subjectId = idParam(body.subjectId);
+            if (!(await ownedSubject(pool, userId, subjectId))) return { missing: true };
+            out.subject_id = subjectId;
+        }
+        if (!partial || body.name !== undefined) {
+            const name = cleanName(body.name, 100);
+            if (!name) return { field: 'name' };
+            out.name = name;
+        }
+        if (!partial || body.kind !== undefined) {
+            if (!GRADE_KINDS.includes(body.kind)) return { field: 'kind' };
+            out.kind = body.kind;
+        }
+        if (!partial || body.grade !== undefined) {
+            const points = toPoints(body.grade, await scaleOf(userId));
+            if (points == null) return { field: 'grade' };
+            out.grade = points;
+        }
+        if (!partial || body.day !== undefined) {
+            const day = cleanDate(body.day);
+            if (!day) return { field: 'day' };
+            out.day = day;
+        }
+        return { values: out };
+    }
+
+    router.get('/grades', async (req, res) => {
+        const userId = req.user.userId;
+        let subjectId = null;
+        if (req.query.subject !== undefined) {
+            subjectId = idParam(req.query.subject);
+            if (subjectId == null) return invalid(res, 'subject');
+        }
+        const rows = (await pool.query(
+            `SELECT ${GRADE_COLUMNS} FROM grades WHERE user_id = $1 AND ($2::int IS NULL OR subject_id = $2) ORDER BY day DESC, id DESC`,
+            [userId, subjectId]
+        )).rows;
+        const scale = await scaleOf(userId);
+        res.json(rows.map((r) => gradeView(r, scale)));
+    });
+
+    router.post('/grades', async (req, res) => {
+        const userId = req.user.userId;
+        const { field, missing, values } = await cleanGrade(userId, req.body || {}, false);
+        if (missing) return notFound(res);
+        if (field) return invalid(res, field);
+        const row = (await pool.query(
+            `INSERT INTO grades (user_id, subject_id, name, kind, grade, day) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${GRADE_COLUMNS}`,
+            [userId, values.subject_id, values.name, values.kind, values.grade, values.day]
+        )).rows[0];
+        res.status(201).json(gradeView(row, await scaleOf(userId)));
+    });
+
+    router.patch('/grades/:id', async (req, res) => {
+        const userId = req.user.userId;
+        const id = idParam(req.params.id);
+        if (id == null) return notFound(res);
+        const { field, missing, values } = await cleanGrade(userId, req.body || {}, true);
+        if (missing) return notFound(res);
+        if (field) return invalid(res, field);
+        const keys = Object.keys(values);
+        if (keys.length === 0) return invalid(res, 'body');
+        const row = (await pool.query(
+            `UPDATE grades SET ${keys.map((k, i) => `${k} = $${i + 3}`).join(', ')} WHERE id = $1 AND user_id = $2 RETURNING ${GRADE_COLUMNS}`,
+            [id, userId, ...keys.map((k) => values[k])]
+        )).rows[0];
+        if (!row) return notFound(res);
+        res.json(gradeView(row, await scaleOf(userId)));
+    });
+
+    router.delete('/grades/:id', async (req, res) => {
+        const id = idParam(req.params.id);
+        const { rowCount } = id == null ? { rowCount: 0 } : await pool.query('DELETE FROM grades WHERE id = $1 AND user_id = $2', [id, req.user.userId]);
+        if (!rowCount) return notFound(res);
+        res.json({ ok: true });
+    });
+
     // ---------- settings ----------
     async function settingsView(userId, account) {
         const clock = await getClock(pool, userId);
@@ -896,13 +998,14 @@ module.exports = ({ pool, realtime, loadTask }) => {
             FROM study_windows WHERE user_id = $1 ORDER BY weekday, start_time, id`,
             [userId]
         )).rows;
-        const user = (await pool.query('SELECT grade_scale, study_mode FROM users WHERE id = $1', [userId])).rows[0];
+        const user = (await pool.query('SELECT grade_scale, grade_written_weight, study_mode FROM users WHERE id = $1', [userId])).rows[0];
         return {
             windows: windows.map((w) => ({ weekday: w.weekday, start: w.start, end: w.end })),
             sessionMinutes: clock.sessionMinutes,
             dailyMaxMinutes: clock.dailyMaxMinutes,
             aiAuto: clock.aiAuto,
             gradeScale: user.grade_scale,
+            gradeWrittenWeight: user.grade_written_weight,
             studyMode: user.study_mode,
             aiAvailable: makeAiClient() !== null && hasAiAccess(account),
         };
@@ -944,6 +1047,10 @@ module.exports = ({ pool, realtime, loadTask }) => {
         if (body.gradeScale !== undefined) {
             if (!SCALES.includes(body.gradeScale)) return invalid(res, 'gradeScale');
             set('grade_scale', body.gradeScale);
+        }
+        if (body.gradeWrittenWeight !== undefined) {
+            if (cleanWeight(body.gradeWrittenWeight) === null) return invalid(res, 'gradeWrittenWeight');
+            set('grade_written_weight', body.gradeWrittenWeight);
         }
         if (body.studyMode !== undefined) {
             if (!STUDY_MODES.includes(body.studyMode)) return invalid(res, 'studyMode');
@@ -1196,7 +1303,17 @@ module.exports = ({ pool, realtime, loadTask }) => {
             'SELECT id, behind_notified_minutes FROM goals WHERE user_id = $1', [userId]
         )).rows.map((r) => [r.id, r.behind_notified_minutes]));
         const rows = statusOf(loaded);
+        // goals whose day is over in the last two weeks and that are still open: Home asks how they went
+        const { today } = await getClock(pool, userId);
+        const ended = (await pool.query(
+            `SELECT goals.id, goals.name, goals.kind, to_char(goals.due, 'YYYY-MM-DD') AS due, subjects.name AS subject_name
+            FROM goals JOIN subjects ON subjects.id = goals.subject_id
+            WHERE goals.user_id = $1 AND goals.status = 'active' AND NOT subjects.archived
+                AND goals.due < $2::date AND goals.due >= $2::date - 14
+            ORDER BY goals.due, goals.id`, [userId, today]
+        )).rows;
         res.json({
+            ended: ended.map((g) => ({ goalId: g.id, name: g.name, kind: g.kind, due: g.due, subjectName: g.subject_name })),
             goals: rows.map(({ g, status }) => ({
                 goalId: g.goal.id, name: g.goal.name, behindMinutes: status.behindMinutes,
                 conflictTaskIds: status.conflictTaskIds, freedMinutes: g.goal.freedMinutes,
