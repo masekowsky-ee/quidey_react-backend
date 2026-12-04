@@ -18,6 +18,7 @@ const express = require("express");
 const quota = require("./utils/quota");
 const { ask, available, AiError, aiErrorResponse, modelFor } = require("./utils/ai");
 const { hasAiAccess, hasAssistant } = require("./utils/access");
+const { withPace } = require("./utils/studyEstimate");
 const assistant = require("./utils/assistant");
 
 const TASK_COLORS = ["red", "orange", "yellow", "green", "teal", "blue", "violet", "pink"];
@@ -431,7 +432,8 @@ module.exports = function aiRouter({ pool, study }) {
                 maxTokens: 4000,
                 timeoutMs: 60000,
             });
-            const parts = cleanExamParts(raw);
+            const pace = await study.paceFor(userId);
+            const parts = cleanExamParts(raw).map(part => ({ ...part, minutes: withPace(part.minutes, pace) }));
             if (parts.length === 0) throw new AiError("AI_FAILED", "no parts");
             prepared = await study.prepareGoal(userId, req.account, goalBody(parts));
             // it passed a moment ago; it can only fail now when something changed meanwhile
@@ -592,7 +594,12 @@ module.exports = function aiRouter({ pool, study }) {
                 maxTokens: 8000,
                 timeoutMs: 90000,
             });
-            return { result: cleanScan(raw, wants) };
+            const result = cleanScan(raw, wants);
+            if (result.plan) {
+                const pace = await study.paceFor(userId);
+                result.plan.parts = result.plan.parts.map(part => ({ ...part, minutes: withPace(part.minutes, pace) }));
+            }
+            return { result };
         });
     });
 
