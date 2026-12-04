@@ -111,8 +111,19 @@ function parseEstimates(response, count) {
     return out;
 }
 
-// One entry per part; any error or timeout -> all null. Sends only part names, subject name, kind, days.
-async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, timeoutMs = 8000 }) {
+const MAX_EXAMPLES = 15;
+
+// "Parts this student finished before" lines for a prompt: names and the minutes they really took
+// (examples: [{ name, minutes }], at most MAX_EXAMPLES); nothing without examples.
+function exampleLines(examples) {
+    const list = (examples || []).slice(0, MAX_EXAMPLES);
+    if (!list.length) return [];
+    return ['Parts this student finished before (name: minutes it really took):', ...list.map((e) => `${e.name}: ${e.minutes}`)];
+}
+
+// One entry per part; any error or timeout -> all null. Sends only part names, subject name, kind, days
+// and the names + real minutes of the student's own finished parts.
+async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, examples, timeoutMs = 8000 }) {
     const empty = parts.map(() => null);
     if (!client || !parts.length || parts.length > MAX_PARTS) return empty;
     const ctrl = new AbortController();
@@ -123,6 +134,7 @@ async function askAi({ client, model, subjectName, kind, daysUntilDue, parts, ti
             `Subject: ${subjectName}`,
             `Kind: ${kind}`,
             `Days until due: ${daysUntilDue}`,
+            ...exampleLines(examples),
             'Parts (index: name):',
             ...parts.map((p, i) => `${i}: ${p}`),
             'Call give_estimates with exactly one entry per index.',
@@ -166,5 +178,5 @@ function wantsAi({ ai, aiAuto }) {
 
 module.exports = {
     pageCount, estimateParts, reviewMinutes, askAi, makeAiClient, aiModel, wantsAi, MAX_PARTS,
-    paceFactor, withPace, pacedEstimates,
+    paceFactor, withPace, pacedEstimates, exampleLines, MAX_EXAMPLES,
 };

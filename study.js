@@ -6,7 +6,7 @@ const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const { sessionCredit, isPending, isReplaceable, goalStatus } = require('./utils/studyStatus');
 const {
-    reviewMinutes, makeAiClient, estimateParts, askAi, aiModel, pageCount, wantsAi, paceFactor, pacedEstimates,
+    reviewMinutes, makeAiClient, estimateParts, askAi, aiModel, pageCount, wantsAi, paceFactor, pacedEstimates, MAX_EXAMPLES,
 } = require('./utils/studyEstimate');
 const { plan } = require('./utils/studyPlanner');
 const { hasAiAccess } = require('./utils/access');
@@ -547,6 +547,19 @@ module.exports = ({ pool, realtime, loadTask }) => {
             [userId]
         );
         return paceFactor(rows);
+    }
+
+    // The user's last finished parts as examples for the AI: names and the minutes they really took,
+    // the subject's own first. Nothing else about the user goes along.
+    async function pastParts(userId, subjectId) {
+        const { rows } = await pool.query(
+            `SELECT goal_parts.name, goal_parts.actual_minutes AS minutes
+            FROM goal_parts JOIN goals ON goals.id = goal_parts.goal_id
+            WHERE goals.user_id = $1 AND goal_parts.role = 'part' AND goal_parts.done_at IS NOT NULL AND goal_parts.actual_minutes > 0
+            ORDER BY (goals.subject_id IS NOT DISTINCT FROM $2) DESC, goal_parts.done_at DESC LIMIT $3`,
+            [userId, subjectId, MAX_EXAMPLES]
+        );
+        return rows;
     }
 
     // Writes a goal from prepareGoal with its parts (and, for "only a date", its calendar event): its id.
@@ -1413,6 +1426,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
                 const days = Math.max(0, Math.round((Date.parse(`${due}T00:00:00Z`) - Date.parse(`${clock.today}T00:00:00Z`)) / 86400000));
                 const answers = await askAi({
                     client, model: aiModel(), subjectName, kind: body.kind, daysUntilDue: days, parts: open.map((i) => parts[i]),
+                    examples: await pastParts(userId, subjectId),
                 });
                 const ai = parts.map(() => null);
                 open.forEach((i, k) => { ai[i] = answers[k]; });
@@ -1426,6 +1440,6 @@ module.exports = ({ pool, realtime, loadTask }) => {
     });
 
     // for the AI's "Plan an exam" and "Shorten" (ai.js), which make, plan and read goals the same way
-    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError, paceFor };
+    router.goals = { prepareGoal, insertGoal, applyPlan, goalDetail, currentPlan, PlanInputError, paceFor, pastParts };
     return router;
 };

@@ -18,7 +18,7 @@ const express = require("express");
 const quota = require("./utils/quota");
 const { ask, available, AiError, aiErrorResponse, modelFor } = require("./utils/ai");
 const { hasAiAccess, hasAssistant } = require("./utils/access");
-const { withPace } = require("./utils/studyEstimate");
+const { withPace, exampleLines } = require("./utils/studyEstimate");
 const assistant = require("./utils/assistant");
 
 const TASK_COLORS = ["red", "orange", "yellow", "green", "teal", "blue", "violet", "pink"];
@@ -424,9 +424,10 @@ module.exports = function aiRouter({ pool, study }) {
         let prepared;
         try {
             const days = Math.round((Date.parse(check.goal.due) - Date.parse(me.today)) / 86400000);
+            const examples = exampleLines(await study.pastParts(userId, check.goal.subjectId));
             const raw = await ask("plan-exam", {
                 system: EXAM_PLAN_SYSTEM,
-                content: [`Subject: ${me.subject}`, `Days until the exam: ${days}`, "Topics:", ...input.topics.map(topic => `- ${topic}`)].join("\n"),
+                content: [`Subject: ${me.subject}`, `Days until the exam: ${days}`, ...examples, "Topics:", ...input.topics.map(topic => `- ${topic}`)].join("\n"),
                 schema: EXAM_PLAN_SCHEMA,
                 model: modelFor(req.account),
                 maxTokens: 4000,
