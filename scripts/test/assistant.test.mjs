@@ -1,4 +1,4 @@
-// The Max assistant: POST /api/ai/assistant (ai.js) and its tool loop (utils/assistant.js).
+// The assistant (Pro and testers): POST /api/ai/assistant (ai.js) and its tool loop (utils/assistant.js).
 // The model is a scripted fake client (utils/ai.js useTestClient), so the real request building,
 // stop_reason handling and error mapping run without the API. The router is mounted in-process
 // on a throwaway database built from schema.sql (connection from .env), skipped without DB_USER.
@@ -145,8 +145,8 @@ beforeEach(async () => {
     await pool.query("DELETE FROM assistant_usage");
 });
 
-test("without Max: 403 MAX_REQUIRED, no allowance taken, no model call", { skip: NO_DB }, async () => {
-    for (const who of [users.pia, users.fred]) {
+test("without Pro or tester: 403 MAX_REQUIRED, no allowance taken, no model call", { skip: NO_DB }, async () => {
+    for (const who of [users.fred]) {
         const r = await ask(who, "Hi");
         assert.equal(r.status, 403);
         assert.equal(r.data.code, "MAX_REQUIRED");
@@ -155,7 +155,7 @@ test("without Max: 403 MAX_REQUIRED, no allowance taken, no model call", { skip:
     assert.equal(calls.length, 0);
 });
 
-test("a tester without Max may use the assistant three times a day, the fourth is refused", { skip: NO_DB }, async () => {
+test("a tester without Pro may use the assistant three times a day, the fourth is refused", { skip: NO_DB }, async () => {
     script = turns(textTurn("ok"));
     for (let i = 0; i < 3; i++) {
         const r = await ask(users.tessa, "Hi");

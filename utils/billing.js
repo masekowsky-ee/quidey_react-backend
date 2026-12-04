@@ -1,18 +1,17 @@
-// Quidey Pro (2,99 € a month or 25 € a year) and Quidey Max (5,99 € / 49 €, a superset of Pro):
-// the subscriptions that support the development. Two ways to pay:
+// Quidey Pro (3,99 € a month or 33 € a year): the one paid plan, for heavier AI use; it supports the
+// development. Pro and Max were merged into it before anybody paid. Two ways to pay:
 //
 //   Stripe (web app)   Checkout for the first payment, the customer portal to change or cancel,
 //                      a webhook that reports every change (STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
-//                      STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY: the two prices of Pro; Max sells
-//                      only with STRIPE_PRICE_MAX_MONTHLY and STRIPE_PRICE_MAX_YEARLY too).
+//                      STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY: the two prices of Pro).
 //   Google Play (app)  the app buys through Google Play Billing and hands the purchase token over;
 //                      the server checks it with the Play Developer API, acknowledges it and keeps
 //                      it up to date from Google's real-time notifications (Pub/Sub push).
 //                      PLAY_PACKAGE_NAME (com.quidey.app), PLAY_SERVICE_ACCOUNT_FILE (JSON key of a
 //                      service account with access to the Play Console's financial data),
 //                      PLAY_RTDN_TOKEN (a secret in the push subscription's URL). Product
-//                      PLAY_PRODUCT_ID (quidey_pro) and PLAY_PRODUCT_ID_MAX (quidey_max), each with the
-//                      base plans "monthly" and "yearly".
+//                      PLAY_PRODUCT_ID (quidey_pro) with the base plans "monthly" and "yearly". A
+//                      purchase of the old Max product (quidey_max) still counts as Pro.
 //
 // Every change ends in refreshProUntil: users.pro_until = the latest end of a subscription that
 // still runs (also when cancelled: paid is paid). Without the settings a way is simply off
@@ -23,40 +22,28 @@ const crypto = require("node:crypto");
 const { JWT } = require("google-auth-library");
 
 const PLANS = ["monthly", "yearly"];
+// 'max': only a purchase of the old Max product in Google Play (it gives Pro; its tier names the product)
 const TIERS = ["pro", "max"];
 // statuses that still give Pro until the period's end (past_due / grace: Stripe / Google retry the payment)
 const RUNNING = ["active", "trialing", "past_due", "canceled_pending", "grace", "on_hold_grace"];
-// a running Stripe Pro in one of these is bought up to Max in place; one in any other running status
-// (past_due: an open invoice Stripe is still retrying) blocks Max at Stripe, since a new Checkout
-// would start a second subscription beside it (PAYMENT_PAST_DUE)
-const UPGRADES_IN_PLACE = ["active", "trialing"];
-const BLOCKS_MAX = RUNNING.filter((status) => !UPGRADES_IN_PLACE.includes(status));
 
 // ---------- Stripe ----------
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || "";
-const STRIPE_PRICES = {
-    pro: { monthly: process.env.STRIPE_PRICE_MONTHLY || "", yearly: process.env.STRIPE_PRICE_YEARLY || "" },
-    max: { monthly: process.env.STRIPE_PRICE_MAX_MONTHLY || "", yearly: process.env.STRIPE_PRICE_MAX_YEARLY || "" },
-};
-// Pro only installations keep working: Max needs its own two prices
-const STRIPE_ENABLED = Boolean(STRIPE_KEY && STRIPE_PRICES.pro.monthly && STRIPE_PRICES.pro.yearly && process.env.STRIPE_WEBHOOK_SECRET);
-const STRIPE_MAX_ENABLED = Boolean(STRIPE_ENABLED && STRIPE_PRICES.max.monthly && STRIPE_PRICES.max.yearly);
+const STRIPE_PRICES = { monthly: process.env.STRIPE_PRICE_MONTHLY || "", yearly: process.env.STRIPE_PRICE_YEARLY || "" };
+const STRIPE_ENABLED = Boolean(STRIPE_KEY && STRIPE_PRICES.monthly && STRIPE_PRICES.yearly && process.env.STRIPE_WEBHOOK_SECRET);
 // the clients a test replaces (no real payment in tests)
 const deps = { stripe: STRIPE_KEY ? new (require("stripe"))(STRIPE_KEY) : null, playRequest: null };
 // a Stripe price id -> { tier, plan } (null when it is none of ours)
 function planOfPrice(priceId) {
-    if (!priceId) return null;
-    for (const tier of TIERS) {
-        const plan = PLANS.find((p) => STRIPE_PRICES[tier][p] === priceId);
-        if (plan) return { tier, plan };
-    }
-    return null;
+    const plan = priceId ? PLANS.find((p) => STRIPE_PRICES[p] === priceId) : null;
+    return plan ? { tier: "pro", plan } : null;
 }
 
 // ---------- Google Play ----------
 const PLAY_PACKAGE = process.env.PLAY_PACKAGE_NAME || "com.quidey.app";
 const PLAY_PRODUCT = process.env.PLAY_PRODUCT_ID || "quidey_pro";
-const PLAY_PRODUCT_MAX = process.env.PLAY_PRODUCT_ID_MAX || "quidey_max";
+// never sold; a purchase of it is still taken (and cancelled with its own product id)
+const PLAY_PRODUCT_MAX = "quidey_max";
 const PLAY_PRODUCTS = { pro: PLAY_PRODUCT, max: PLAY_PRODUCT_MAX };
 const tierOfPlayProduct = (productId) => TIERS.find((tier) => PLAY_PRODUCTS[tier] === productId) ?? null;
 let playAccount = null;
@@ -90,24 +77,21 @@ const playRequest = (method, url) => deps.playRequest(method, url);
 
 // ---------- the account's Pro ----------
 
-// users.pro_until from the account's running subscriptions (null when none; Max counts for Pro too),
-// users.max_until from the running Max ones
+// users.pro_until from the account's running subscriptions (null when none); max_until is the
+// old Max field, cleared so it can't keep Pro alive after the subscription ends
 async function refreshProUntil(db, userId) {
     if (!userId) return;
     await db.query(
         `UPDATE users SET pro_until = (
             SELECT max(current_period_end) FROM subscriptions
             WHERE user_id = $1 AND status = ANY($2::text[]) AND current_period_end > now()
-        ), max_until = (
-            SELECT max(current_period_end) FROM subscriptions
-            WHERE user_id = $1 AND tier = 'max' AND status = ANY($2::text[]) AND current_period_end > now()
-        ) WHERE id = $1`,
+        ), max_until = NULL WHERE id = $1`,
         [userId, RUNNING]
     );
 }
 
 // tier: 'pro' | 'max', always given by the caller: the upsert overwrites the row's tier, so a call
-// that left it out would turn a Max subscription into Pro
+// that left it out would lose which Play product an old Max purchase belongs to
 async function saveSubscription(db, { userId, provider, providerId, plan, tier, status, periodEnd, cancelAtPeriodEnd }) {
     if (!TIERS.includes(tier)) throw new Error(`saveSubscription needs a tier (pro | max), got ${tier}`);
     const saved = await db.query(
@@ -124,78 +108,36 @@ async function saveSubscription(db, { userId, provider, providerId, plan, tier, 
     return owner;
 }
 
-// Whether the account has a running Stripe Pro whose payment is overdue (or in another running status
-// the in-place upgrade doesn't take): Max can't be bought at Stripe until it is settled in the portal
-async function stripeProPastDue(db, userId) {
-    const { rows } = await db.query(
-        `SELECT 1 FROM subscriptions WHERE user_id = $1 AND provider = 'stripe' AND tier = 'pro'
-            AND status = ANY($2::text[]) AND current_period_end > now() LIMIT 1`,
-        [userId, BLOCKS_MAX]
-    );
-    return rows.length > 0;
-}
-
-// What the app shows: { active, gift, until, tier: 'max' | 'pro' | null, maxUntil, subscription: {
-// provider, tier, plan, status, periodEnd, cancelAtPeriodEnd } | null, paymentPastDue, stripe, stripeMax, play }
-// (stripe / stripeMax / play: whether that way is open; paymentPastDue: a running Stripe Pro waits for a
-// payment, so the web offers no Max upgrade until it is settled, see stripeProPastDue)
+// What the app shows: { active, gift, until, subscription: { provider, tier, plan, status, periodEnd,
+// cancelAtPeriodEnd } | null, canManageStripe, stripe, play } (stripe / play: whether that way is open)
 async function proStatus(db, userId) {
     const user = (await db.query("SELECT is_pro, pro_until, is_max, max_until, stripe_customer_id FROM users WHERE id = $1", [userId])).rows[0];
     const sub = (await db.query(
         `SELECT provider, tier, plan, status, current_period_end, cancel_at_period_end FROM subscriptions
-        WHERE user_id = $1 ORDER BY (status = ANY($2::text[]) AND current_period_end > now()) DESC, (tier = 'max') DESC, current_period_end DESC NULLS LAST LIMIT 1`,
+        WHERE user_id = $1 ORDER BY (status = ANY($2::text[]) AND current_period_end > now()) DESC, current_period_end DESC NULLS LAST LIMIT 1`,
         [userId, RUNNING]
     )).rows[0];
-    const maxActive = Boolean(user?.is_max || (user?.max_until && new Date(user.max_until) > new Date()));
-    const proActive = maxActive || Boolean(user?.is_pro || (user?.pro_until && new Date(user.pro_until) > new Date()));
+    const running = (until) => Boolean(until && new Date(until) > new Date());
     return {
-        active: proActive,
+        active: Boolean(user?.is_pro || user?.is_max || running(user?.pro_until) || running(user?.max_until)),
         gift: Boolean(user?.is_pro || user?.is_max),
         until: user?.pro_until ?? null,
-        tier: maxActive ? "max" : proActive ? "pro" : null,
-        maxUntil: user?.max_until ?? null,
         subscription: sub ? {
             provider: sub.provider, tier: sub.tier, plan: sub.plan, status: sub.status,
             periodEnd: sub.current_period_end, cancelAtPeriodEnd: sub.cancel_at_period_end,
         } : null,
-        paymentPastDue: await stripeProPastDue(db, userId),
         canManageStripe: Boolean(STRIPE_ENABLED && user?.stripe_customer_id),
         stripe: STRIPE_ENABLED,
-        stripeMax: STRIPE_MAX_ENABLED,
         play: PLAY_ENABLED,
     };
 }
 
 // ---------- Stripe: checkout, portal, webhook ----------
 
-// Checkout for a tier and plan. A running Stripe Pro that is bought up to Max is changed in place
-// (one subscription, the unused Pro time credited, the difference invoiced now, nothing happens if
-// that payment fails): answers { upgraded: true }. Otherwise { url } of a Checkout session.
-// A running Stripe Pro in a status the in-place change doesn't take (past_due) is refused with an
-// error { status: 409, code: 'PAYMENT_PAST_DUE' } before anything is created at Stripe.
-async function stripeCheckout(db, { userId, tier = "pro", plan, language, frontendUrl }) {
-    const price = STRIPE_PRICES[tier]?.[plan];
-    if (!price) throw new Error(`No Stripe price for ${tier} ${plan}`);
-    if (tier === "max") {
-        if (await stripeProPastDue(db, userId)) {
-            throw Object.assign(new Error("The Pro subscription has an unpaid invoice"), { status: 409, code: "PAYMENT_PAST_DUE" });
-        }
-        const running = (await db.query(
-            "SELECT provider_id FROM subscriptions WHERE user_id = $1 AND provider = 'stripe' AND tier = 'pro' AND status = ANY($2::text[]) AND current_period_end > now() ORDER BY current_period_end DESC LIMIT 1",
-            [userId, UPGRADES_IN_PLACE]
-        )).rows[0];
-        if (running) {
-            const sub = await deps.stripe.subscriptions.retrieve(running.provider_id);
-            const updated = await deps.stripe.subscriptions.update(running.provider_id, {
-                items: [{ id: sub.items.data[0].id, price }],
-                proration_behavior: "always_invoice",
-                payment_behavior: "error_if_incomplete",
-                cancel_at_period_end: false,
-            });
-            await saveStripeSubscription(db, updated);
-            return { upgraded: true };
-        }
-    }
+// Checkout for a plan: { url } of a Checkout session
+async function stripeCheckout(db, { userId, plan, language, frontendUrl }) {
+    const price = STRIPE_PRICES[plan];
+    if (!price) throw new Error(`No Stripe price for ${plan}`);
     const user = (await db.query("SELECT email, stripe_customer_id FROM users WHERE id = $1", [userId])).rows[0];
     let customer = user.stripe_customer_id;
     if (!customer) {
@@ -215,8 +157,8 @@ async function stripeCheckout(db, { userId, tier = "pro", plan, language, fronte
         custom_text: {
             submit: {
                 message: en
-                    ? `Quidey ${tier === "max" ? "Max" : "Pro"} supports the development. It renews automatically until you cancel; you can cancel at any time to the end of the period. No VAT is charged (small business, § 19 UStG).`
-                    : `Quidey ${tier === "max" ? "Max" : "Pro"} unterstützt die Entwicklung. Es verlängert sich automatisch, bis du kündigst; kündigen kannst du jederzeit zum Ende des Zeitraums. Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.`,
+                    ? `Quidey Pro supports the development. It renews automatically until you cancel; you can cancel at any time to the end of the period. No VAT is charged (small business, § 19 UStG).`
+                    : `Quidey Pro unterstützt die Entwicklung. Es verlängert sich automatisch, bis du kündigst; kündigen kannst du jederzeit zum Ende des Zeitraums. Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.`,
             },
         },
     });
@@ -240,7 +182,7 @@ async function saveStripeSubscription(db, sub) {
         userId = (await db.query("SELECT id FROM users WHERE stripe_customer_id = $1", [String(sub.customer)])).rows[0]?.id ?? null;
     }
     const periodEnd = item?.current_period_end ?? sub.current_period_end;
-    const owner = await saveSubscription(db, {
+    return saveSubscription(db, {
         userId,
         provider: "stripe",
         providerId: sub.id,
@@ -250,34 +192,6 @@ async function saveStripeSubscription(db, sub) {
         periodEnd: periodEnd ? new Date(periodEnd * 1000) : null,
         cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end || sub.cancel_at),
     });
-    if (priced.tier === "max" && RUNNING.includes(sub.status)) await retireOtherPro(db, owner, "stripe", sub.id);
-    return owner;
-}
-
-// A running Max makes the account's other running Pro subscriptions pointless (Max includes Pro):
-// their renewal is cancelled, the time already paid runs out. Never throws: a failure is logged and
-// tried again with the next change of the Max subscription.
-async function retireOtherPro(db, userId, keepProvider, keepProviderId) {
-    if (!userId) return;
-    const others = (await db.query(
-        `SELECT provider, provider_id FROM subscriptions
-        WHERE user_id = $1 AND tier = 'pro' AND status = ANY($2::text[]) AND cancel_at_period_end = false
-            AND NOT (provider = $3 AND provider_id = $4)`,
-        [userId, RUNNING, keepProvider, keepProviderId]
-    )).rows;
-    for (const other of others) {
-        try {
-            if (other.provider === "stripe") {
-                // stores the new cancel_at_period_end of that (Pro) subscription
-                await saveStripeSubscription(db, await deps.stripe.subscriptions.update(other.provider_id, { cancel_at_period_end: true }));
-            } else if (other.provider === "play") {
-                await playRequest("POST", `${PLAY_API}/subscriptions/${encodeURIComponent(PLAY_PRODUCT)}/tokens/${encodeURIComponent(other.provider_id)}:cancel`);
-                await db.query("UPDATE subscriptions SET cancel_at_period_end = true, updated_at = now() WHERE provider = 'play' AND provider_id = $1", [other.provider_id]);
-            }
-        } catch (err) {
-            console.error(`Ending the Pro subscription (${other.provider}) of user ${userId} after Max failed:`, err.message);
-        }
-    }
 }
 
 // The webhook: (raw body, signature header) → the user whose Pro changed (or null)
@@ -285,7 +199,7 @@ async function stripeWebhook(db, rawBody, signature) {
     const event = deps.stripe.webhooks.constructEvent(rawBody, signature, process.env.STRIPE_WEBHOOK_SECRET);
     if (event.type.startsWith("customer.subscription.")) {
         // Stripe doesn't keep the order of events and retries old ones for days: the payload may
-        // describe the subscription as it was (a Pro price after the upgrade to Max), so the
+        // describe the subscription as it was (cancelled after it was renewed), so the
         // current state is asked for. Only a subscription Stripe no longer knows keeps its payload.
         let current = event.data.object;
         try {
@@ -356,7 +270,6 @@ async function savePlayPurchase(db, purchaseToken, userId = null) {
         periodEnd: line.expiryTime ? new Date(line.expiryTime) : null,
         cancelAtPeriodEnd: line.autoRenewingPlan ? line.autoRenewingPlan.autoRenewEnabled === false : true,
     });
-    if (tier === "max" && RUNNING.includes(playStatus(purchase.subscriptionState))) await retireOtherPro(db, owner, "play", purchaseToken);
     // a purchase that isn't acknowledged within 3 days is refunded by Google
     if (purchase.acknowledgementState === "ACKNOWLEDGEMENT_STATE_PENDING" && ["active", "grace"].includes(playStatus(purchase.subscriptionState))) {
         await playRequest("POST", `${PLAY_API}/subscriptions/${encodeURIComponent(line.productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`);
@@ -404,7 +317,7 @@ async function cancelAllSubscriptions(db, userId) {
 }
 
 module.exports = {
-    PLANS, TIERS, STRIPE_ENABLED, STRIPE_MAX_ENABLED, PLAY_ENABLED, PLAY_PRODUCT, PLAY_PRODUCT_MAX,
+    PLANS, TIERS, STRIPE_ENABLED, PLAY_ENABLED, PLAY_PRODUCT, PLAY_PRODUCT_MAX,
     planOfPrice, _deps: deps,
     proStatus, refreshProUntil, saveSubscription,
     stripeCheckout, stripePortal, stripeWebhook, stripeCancelAtPeriodEnd,

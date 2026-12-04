@@ -881,7 +881,7 @@ app.get("/api/me" , authenticateToken, async (req, res) => {
             proSales: PRO_BILLING,
             // Pro: paid (pro_until ahead) or a gift (is_pro); limits/usage only on the free plan
             pro: { active: hasPro(row), gift: row.is_pro, until: row.pro_until },
-            // Max (above Pro): a gift (is_max), a running subscription (max_until) or an admin
+            // the former Max, now the same as Pro (kept for older apps)
             max: { active: hasMax(row), gift: row.is_max, until: row.max_until },
             limits: limited(row) ? { ...FREE_LIMITS, statsDays: FREE_STATS_DAYS } : null,
             usage: limited(row) ? await usage(pool, row.id) : null,
@@ -6432,12 +6432,13 @@ app.post("/api/push/test", pushTestLimiter, async (req, res) => {
 });
 
 // ---------- Quidey Pro (utils/billing.js) ----------
-// Pro supports the development: 2,99 € a month or 25 € a year, through Stripe (web) or Google
+// Pro, the one paid plan (heavier AI use), supports the development: 3,99 € a month or 33 € a year
+// (the yearly price keeps the old Max ratio, 49 € to 5,99 €), through Stripe (web) or Google
 // Play (Android app). These routes need only a signed-in account (not app access: somebody
 // without access may buy Pro to get in). The webhooks and the cancel button are public.
 const FRONTEND_URL = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
 // shown in the app; the real prices live at Stripe / in the Play Console (keep them the same)
-const PRO_PRICES = { currency: "EUR", monthly: 2.99, yearly: 25, max: { monthly: 5.99, yearly: 49 } };
+const PRO_PRICES = { currency: "EUR", monthly: 3.99, yearly: 33 };
 
 const billingLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -6455,7 +6456,7 @@ const proChanged = (userId) => {
     realtime.toUser(userId, "pro:changed", {});
 };
 
-// My Pro / Max: { active, gift, until, tier, maxUntil, subscription, paymentPastDue, canManageStripe, stripe, stripeMax, play, prices, playAccountId }
+// My Pro: { active, gift, until, subscription, canManageStripe, stripe, play, prices, playAccountId }
 app.get("/api/billing", authenticateToken, requireProBilling, async (req, res) => {
     try {
         res.json({ ...(await billing.proStatus(pool, req.user.userId)), prices: PRO_PRICES, playAccountId: billing.playAccountId(req.user.userId) });
@@ -6464,31 +6465,18 @@ app.get("/api/billing", authenticateToken, requireProBilling, async (req, res) =
     }
 });
 
-// Stripe Checkout for { tier: 'pro' | 'max' (default pro), plan: 'monthly' | 'yearly' }: { url } to send
-// the browser to, or { upgraded: true } when a running Stripe Pro was changed to Max in place (prorated);
-// 409 PAYMENT_PAST_DUE for Max while a Stripe Pro waits for its payment (nothing created at Stripe)
+// Stripe Checkout for { plan: 'monthly' | 'yearly' }: { url } to send the browser to
 app.post("/api/billing/checkout", authenticateToken, requireProBilling, billingLimiter, async (req, res) => {
     if (!billing.STRIPE_ENABLED) return res.status(503).json({ error: "Payments are not set up", code: "BILLING_DISABLED" });
     const plan = req.body?.plan;
-    const tier = req.body?.tier ?? "pro";
     if (!billing.PLANS.includes(plan)) return invalidInput(res, "plan");
-    if (!billing.TIERS.includes(tier)) return invalidInput(res, "tier");
-    // an installation without the Max prices sells Pro only
-    if (tier === "max" && !billing.STRIPE_MAX_ENABLED) return res.status(503).json({ error: "Payments are not set up", code: "BILLING_DISABLED" });
     try {
         const status = await billing.proStatus(pool, req.user.userId);
-        // a running subscription is changed in the portal, not bought twice (Pro to Max is the exception)
-        const has = tier === "max" ? status.tier === "max" : Boolean(status.until && new Date(status.until) > new Date());
-        if (has) return res.status(409).json({ error: `You already have ${tier === "max" ? "Max" : "Pro"}`, code: "ALREADY_SUBSCRIBED" });
-        // a Stripe Pro waiting for its payment can't be changed in place, and a new Checkout would
-        // be a second subscription beside it: settle the payment in the portal first
-        if (tier === "max" && status.paymentPastDue) return res.status(409).json({ error: "Settle the open Pro payment first", code: "PAYMENT_PAST_DUE" });
+        // a running subscription is changed in the portal, not bought twice
+        if (status.until && new Date(status.until) > new Date()) return res.status(409).json({ error: "You already have Pro", code: "ALREADY_SUBSCRIBED" });
         const language = LANGUAGES.includes(req.body?.language) ? req.body.language : "de";
-        const result = await billing.stripeCheckout(pool, { userId: req.user.userId, tier, plan, language, frontendUrl: FRONTEND_URL });
-        if (result.upgraded) proChanged(req.user.userId);
-        res.json(result);
+        res.json(await billing.stripeCheckout(pool, { userId: req.user.userId, plan, language, frontendUrl: FRONTEND_URL }));
     } catch (err) {
-        if (err?.code === "PAYMENT_PAST_DUE") return res.status(409).json({ error: "Settle the open Pro payment first", code: "PAYMENT_PAST_DUE" });
         serverError(res, err);
     }
 });

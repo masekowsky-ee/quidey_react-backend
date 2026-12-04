@@ -23,11 +23,12 @@ const requireProBilling = (req, res, next) => {
     res.status(404).json({ error: "Quidey Pro isn't available yet", code: "BILLING_OFF" });
 };
 
-// Max (the tier above Pro): users.is_max (a gift) or a running Max subscription (users.max_until); admins too.
-// Max is a superset of Pro, so hasPro is true for it as well.
-const hasMax = (account) => Boolean(account && (account.is_max || account.is_admin || (account.max_until && new Date(account.max_until) > new Date())));
-
-const hasPro = (account) => Boolean(account.is_pro || (account.pro_until && new Date(account.pro_until) > new Date()) || hasMax(account));
+// Pro: a gift (is_pro), a running subscription (pro_until) or an admin. One paid plan since Pro and
+// Max were merged: the old Max fields (is_max gift, max_until) still count as Pro.
+const running = (until) => Boolean(until && new Date(until) > new Date());
+const hasPro = (account) => Boolean(account && (account.is_pro || account.is_max || account.is_admin || running(account.pro_until) || running(account.max_until)));
+// the former Max tier, kept as a name so callers don't break
+const hasMax = hasPro;
 
 // The trial version: an account that chose "continue with the trial version" on the beta screen (users.trial_at)
 // gets into the app with the free plan's limits (utils/limits.js).
@@ -38,9 +39,9 @@ const hasFullAccess = (account) => ACCESS_MODE === "open" || Boolean(hasPro(acco
 
 const hasAppAccess = (account) => hasFullAccess(account) || hasTrial(account);
 
-// The AI assistant: Max, and testers with a small daily allowance (QUOTA_ASSISTANT_TESTER, 3 by default,
-// see assistantMax in utils/quota.js). A tester who is also Max has the Max allowance.
-const hasAssistant = (account) => Boolean(account && (hasMax(account) || account.is_tester));
+// The AI assistant: Pro, and testers with a small daily allowance (QUOTA_ASSISTANT_TESTER, 3 by default,
+// see assistantMax in utils/quota.js). A tester who is also Pro has the Pro allowance.
+const hasAssistant = (account) => Boolean(account && (hasPro(account) || account.is_tester));
 
 // The AI features (utils/ai.js, ai.js, the study estimates, the homework time estimate): Pro (a gift or a
 // running subscription) and admins; testers get no AI unless they are Pro too.
@@ -53,11 +54,10 @@ const hasTesterAccess = (account) => Boolean(account.is_tester || account.is_adm
 const hasNoLimits = (account) => Boolean(hasPro(account) || account.is_tester || account.is_admin);
 
 // The same as hasPro / hasAppAccess, for SQL on the users table
-const MAX_SQL = "(users.is_max OR users.is_admin OR users.max_until > now())";
-const PRO_SQL = `(users.is_pro OR users.pro_until > now() OR ${MAX_SQL})`;
+const PRO_SQL = "(users.is_pro OR users.is_max OR users.is_admin OR users.pro_until > now() OR users.max_until > now())";
 const APP_ACCESS_SQL = ACCESS_MODE === "open" ? "true" : `(${PRO_SQL} OR users.is_tester OR users.is_admin OR users.trial_at IS NOT NULL)`;
 
 // The same as hasTesterAccess, for SQL on the users table
 const TESTER_ACCESS_SQL = "(users.is_tester OR users.is_admin)";
 
-module.exports = { ACCESS_MODE, PRO_BILLING, requireProBilling, hasMax, hasAssistant, hasPro, hasAiAccess, hasTrial, hasFullAccess, hasAppAccess, hasTesterAccess, hasNoLimits, MAX_SQL, PRO_SQL, APP_ACCESS_SQL, TESTER_ACCESS_SQL };
+module.exports = { ACCESS_MODE, PRO_BILLING, requireProBilling, hasMax, hasAssistant, hasPro, hasAiAccess, hasTrial, hasFullAccess, hasAppAccess, hasTesterAccess, hasNoLimits, PRO_SQL, APP_ACCESS_SQL, TESTER_ACCESS_SQL };

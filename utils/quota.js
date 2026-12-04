@@ -5,21 +5,21 @@
 // the last one: → { ok, used, max, day, resetsAt }. giveBack(...) returns it when the work failed.
 // The app reads what is left from GET /api/ai/quota.
 
-const { hasMax, hasPro } = require("./access");
+const { hasPro } = require("./access");
 
 const DAILY = {
     // a document / photos / a note read into a study plan, notes or entries
     scan: Number(process.env.QUOTA_SCAN) || 1,
     // a quick-entry line the rules didn't understand, read by the AI
     ai_line: Number(process.env.QUOTA_AI_LINE) || 5,
-    // a message to the assistant (Max)
+    // a message to the assistant (Pro)
     assistant: Number(process.env.QUOTA_ASSISTANT) || 20,
 };
-// testers without Max may try the assistant a few times a day
+// testers without Pro may try the assistant a few times a day
 const ASSISTANT_TESTER = Number(process.env.QUOTA_ASSISTANT_TESTER) || 3;
 
-// the assistant's messages a day for this account: Max (and admins) the full allowance, testers a few
-const assistantMax = (account) => (hasMax(account) ? DAILY.assistant : ASSISTANT_TESTER);
+// the assistant's messages a day for this account: Pro (and admins) the full allowance, testers a few
+const assistantMax = (account) => (hasPro(account) ? DAILY.assistant : ASSISTANT_TESTER);
 // the names the app sees
 const PUBLIC_NAME = { scan: "scan", ai_line: "aiLine", assistant: "assistant", exam_plan: "examPlan" };
 

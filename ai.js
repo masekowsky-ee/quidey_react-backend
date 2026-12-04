@@ -11,7 +11,7 @@
 // Only the line, today's date and the names of my event types go to Anthropic; nothing is kept.
 //   POST /api/ai/plan-exam  (everybody with app access, its own allowance, see below)
 //   POST /api/ai/goals/:id/shorten  (the same allowance, see below)
-//   POST /api/ai/assistant  (Max only, see below)
+//   POST /api/ai/assistant  (Pro and testers, see below)
 //   POST /api/ai/scan       (Pro; a syllabus for everybody with app access, see below)
 
 const express = require("express");
@@ -506,16 +506,16 @@ module.exports = function aiRouter({ pool, study }) {
     });
 
     //   POST /api/ai/assistant { messages: [{ role: 'user' | 'assistant', content }], language: 'de' | 'en' }
-    //        → { message, actions, quota }: the Max assistant (utils/assistant.js, where the actions
-    //        are described). Max, and testers (403 MAX_REQUIRED for everybody else, before anything is counted); one "assistant"
-    //        of the day (20 for Max, 3 for a tester without Max, QUOTA_ASSISTANT_TESTER; 429 QUOTA_REACHED with resetsAt when none is left). It is given back when
+    //        → { message, actions, quota }: the assistant (utils/assistant.js, where the actions
+    //        are described). Pro, and testers (403 MAX_REQUIRED, the code from when it was Max's, for everybody else, before anything is counted); one "assistant"
+    //        of the day (20 for Pro, 3 for a tester without Pro, QUOTA_ASSISTANT_TESTER; 429 QUOTA_REACHED with resetsAt when none is left). It is given back when
     //        the AI fails before the model answered once; after that the message counts even if the
     //        run fails (max_tokens, too many steps), so failing runs can't be repeated for free. Up to 40 messages, the user's up to 2000 characters (longer answers are
     //        shortened, and the message sent back is never longer), the last one the user's; only
     //        the last 10 go to Anthropic. Nothing of the chat is kept here, only the day's token numbers.
     router.post("/assistant", (req, res, next) => {
         if (hasAssistant(req.account)) return next();
-        res.status(403).json({ error: "The assistant is part of Quidey Max", code: "MAX_REQUIRED" });
+        res.status(403).json({ error: "The assistant is part of Quidey Pro", code: "MAX_REQUIRED" });
     }, async (req, res) => {
         const body = assistant.readRequest(req.body);
         if (body.error) return res.status(400).json({ error: "Up to 40 messages of 1 to 2000 characters, the last one yours, and the language", code: "INVALID_INPUT", field: body.error });
