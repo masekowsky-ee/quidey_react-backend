@@ -6093,6 +6093,16 @@ describe("iCal: the course timetable (university mode)", () => {
         assert.equal(failed.status, 200);
         assert.equal(failed.data.lastError, "ICAL_UNREACHABLE");
         assert.equal((await lessonsOf(ilse)).data.lessons.length, 1);
+        // sealed with another key (UNTIS_SECRET changed): said, not a server error; the lessons stay
+        await sql("UPDATE ical_feeds SET url = 'AAAA:BBBB:CCCC', last_synced_at = now() - interval '2 minutes' WHERE user_id = $1", [ilse.id]);
+        const unreadable = await call("GET", "/api/ical", null, ilse.token);
+        assert.equal(unreadable.status, 200);
+        assert.equal(unreadable.data.host, null);
+        assert.equal(unreadable.data.lastError, "ICAL_UNAVAILABLE");
+        const resynced = await call("POST", "/api/ical/sync", null, ilse.token);
+        assert.equal(resynced.status, 200);
+        assert.equal(resynced.data.lastError, "ICAL_UNAVAILABLE");
+        assert.equal((await lessonsOf(ilse)).data.lessons.length, 1);
     });
 
     test("removing deletes the link and every lesson; without app access there is nothing", async () => {

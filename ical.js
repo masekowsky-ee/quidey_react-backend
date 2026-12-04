@@ -29,11 +29,24 @@ const day = (value) => (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(
     && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value ? value : null);
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 
+// the sealed link, or null when it can't be opened (no key, or the key was changed)
+function linkOf(row) {
+    try {
+        return open(row.url);
+    } catch {
+        return null;
+    }
+}
+
 // like Untis: only the link's host, never the link
 function status(row) {
     const available = canStorePasswords();
     if (!row) return { available, connected: false };
-    return { available, connected: true, host: available ? new URL(open(row.url)).hostname : null, lastSyncedAt: row.last_synced_at, lastError: row.last_error };
+    const link = linkOf(row);
+    return {
+        available, connected: true, host: link ? new URL(link).hostname : null, lastSyncedAt: row.last_synced_at,
+        lastError: link ? row.last_error : "ICAL_UNAVAILABLE",
+    };
 }
 
 module.exports = function icalRouter({ pool }) {
@@ -88,9 +101,14 @@ module.exports = function icalRouter({ pool }) {
         const job = (async () => {
             tried.set(userId, Date.now());
             const row = await feed(userId);
-            if (!row || !canStorePasswords()) return;
+            if (!row) return;
+            const link = linkOf(row);
+            if (!link) {
+                await pool.query("UPDATE ical_feeds SET last_error = 'ICAL_UNAVAILABLE' WHERE user_id = $1", [userId]);
+                return;
+            }
             try {
-                await store(userId, await load(userId, open(row.url)));
+                await store(userId, await load(userId, link));
             } catch (err) {
                 if (!(err instanceof ical.IcalError)) throw err;
                 await pool.query("UPDATE ical_feeds SET last_error = $2 WHERE user_id = $1", [userId, err.code]);

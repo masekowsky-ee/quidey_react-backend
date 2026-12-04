@@ -16,6 +16,7 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 10000;
 const MAX_REDIRECTS = 3;
 const MAX_LESSONS = 5000;
+const MAX_WEEKS = 2000; // weeks one rule may walk after jumping to the window (the window is ~30 weeks)
 const DAY_MS = 86400000;
 
 class IcalError extends Error {
@@ -237,7 +238,9 @@ function* starts(event, start, skipped, from, to) {
     const until = rule.UNTIL && readTime(rule.UNTIL, {}, start.zone);
     const untilMs = until ? (until.date ? wallToUtc(until.wall + DAY_MS - 1, until.zone) : wallToUtc(until.wall, until.zone)) : Infinity;
     const startDay = new Date(start.wall).getUTCDay();
-    const days = (rule.BYDAY ? rule.BYDAY.split(",").map(d => RULE_DAYS.indexOf(d.trim().slice(-2).toUpperCase())).filter(d => d >= 0) : [startDay]);
+    const listed = (rule.BYDAY ?? "").split(",").map(d => RULE_DAYS.indexOf(d.trim().slice(-2).toUpperCase())).filter(d => d >= 0);
+    // no valid day listed (also BYDAY=XX): the start's own weekday, so every week has a date
+    const days = listed.length ? listed : [startDay];
     const offsets = [...new Set(days.map(d => (d + 6) % 7))].sort((a, b) => a - b); // Monday first
     const weekStart = start.wall - ((startDay + 6) % 7) * DAY_MS;
     // jump to the first week that can reach the window (each of its dates + 2 days ≥ from); the dates of the
@@ -246,7 +249,8 @@ function* starts(event, start, skipped, from, to) {
     const skippedWeeks = Math.max(0, Math.ceil((from - 8 * DAY_MS - weekStart) / WEEK_MS));
     let n = skippedWeeks === 0 ? 0 : offsets.filter(offset => weekStart + offset * DAY_MS >= start.wall).length + (skippedWeeks - 1) * offsets.length;
     if (n >= count) return;
-    for (let week = skippedWeeks * interval; ; week += interval) {
+    // bounded by the window anyway; the cap makes sure no input can spin here
+    for (let week = skippedWeeks * interval, steps = 0; steps < MAX_WEEKS; week += interval, steps += 1) {
         for (const offset of offsets) {
             const wall = weekStart + (week * 7 + offset) * DAY_MS;
             if (wall < start.wall) continue;

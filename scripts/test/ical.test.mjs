@@ -139,3 +139,11 @@ test("rules from long ago jump to the window: fast, and COUNT still counts the d
     assert.deepEqual(late.map(l => at(l.startsAt)), twice.map(l => at(l.startsAt)).filter(s => s >= "2026-09-01" && s < "2026-10-13"));
     assert.equal(twice.length, 30);
 });
+
+test("a weekly rule without a valid day takes the start's weekday and ends", () => {
+    const text = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:x", "DTSTART:20260907T080000Z", "DTEND:20260907T090000Z", "RRULE:FREQ=WEEKLY;BYDAY=XX", "SUMMARY:Kaputt", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    const started = performance.now();
+    const lessons = ical.parseIcs(text, { from: Date.parse("2026-09-01T00:00:00Z"), to: Date.parse("2026-09-22T00:00:00Z") });
+    assert.ok(performance.now() - started < 100);
+    assert.deepEqual(lessons.map(l => at(l.startsAt)), ["2026-09-07T08:00:00.000Z", "2026-09-14T08:00:00.000Z", "2026-09-21T08:00:00.000Z"]);
+});
