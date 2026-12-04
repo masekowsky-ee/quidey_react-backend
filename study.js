@@ -1403,7 +1403,7 @@ module.exports = ({ pool, realtime, loadTask }) => {
 
         const clock = await getClock(pool, userId);
         const client = hasAiAccess(req.account) && wantsAi({ ai: body.ai ?? undefined, aiAuto: clock.aiAuto }) ? makeAiClient() : null;
-        const open = estimates.flatMap((e, i) => (e.source === 'default' ? [i] : [])); // only what nothing else could estimate
+        const open = estimates.flatMap((e, i) => (e.source === 'pages' ? [] : [i])); // pages are exact; the AI sees each part's size
         let aiUsed = false;
         let aiFailed = false;
         if (client && open.length) {

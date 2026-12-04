@@ -1,4 +1,4 @@
-// Study goals: minute estimates per part (history -> pages -> AI -> defaults), the user's pace and the
+// Study goals: minute estimates per part (pages -> AI -> history -> defaults), the user's pace and the
 // Claude call.
 // Pure except makeAiClient (reads env). askAi takes the client by injection.
 
@@ -62,12 +62,13 @@ function estimateParts({ parts, kind, history, ai }) {
     const pageMedian = perPage.length >= MIN_SAMPLES ? median(perPage) : null;
     const dflt = DEFAULTS[kind] ?? DEFAULTS.other;
 
+    // pages are exact for this part; the AI sees its size; history only knows parts of this kind
     return parts.map((part, i) => {
-        if (histMedian != null) return { minutes: clamp(histMedian), source: 'history' };
         const pages = pageMedian != null ? pageCount(part.name) : null;
         if (pages != null) return { minutes: clamp(pages * pageMedian), source: 'pages' };
         const a = ai ? ai[i] : null;
         if (typeof a === 'number' && Number.isFinite(a)) return { minutes: clamp(a), source: 'ai' };
+        if (histMedian != null) return { minutes: clamp(histMedian), source: 'history' };
         return { minutes: clamp(dflt), source: 'default' };
     });
 }

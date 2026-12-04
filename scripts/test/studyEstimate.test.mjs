@@ -29,14 +29,13 @@ test('pageCount is null without a usable range', () => {
     assert.equal(pageCount('S. 40-10'), null);
 });
 
-test('history beats pages beats AI beats default', () => {
+test('pages beat AI beat history beat default', () => {
     const history = { sameSubjectKind: [60, 90, 300], sameKind: [], minutesPerPage: [2, 2, 2] };
-    const parts = [{ name: 'S. 10-20', kind: 'part' }];
-    assert.deepEqual(est({ parts, history, ai: [200] }), [{ minutes: 90, source: 'history' }]);
-    assert.deepEqual(est({ parts, history: { ...history, sameSubjectKind: [] }, ai: [200] }), [{ minutes: 20, source: 'pages' }]);
-    assert.deepEqual(est({ parts, ai: [200] }), [{ minutes: 200, source: 'ai' }]);
-    assert.deepEqual(est({ parts, ai: [null] }), [{ minutes: 120, source: 'default' }]);
-    assert.deepEqual(est({ parts }), [{ minutes: 120, source: 'default' }]);
+    const parts = [{ name: 'S. 10-20', kind: 'part' }, { name: 'Kapitel 1', kind: 'part' }];
+    assert.deepEqual(est({ parts, history, ai: [null, 200] }), [{ minutes: 20, source: 'pages' }, { minutes: 200, source: 'ai' }]);
+    assert.deepEqual(est({ parts, history, ai: [null, null] })[1], { minutes: 90, source: 'history' });
+    assert.deepEqual(est({ parts: [parts[1]], ai: [null] }), [{ minutes: 120, source: 'default' }]);
+    assert.deepEqual(est({ parts: [parts[1]] }), [{ minutes: 120, source: 'default' }]);
 });
 
 test('history needs 3 samples, same-subject-kind beats same-kind', () => {
