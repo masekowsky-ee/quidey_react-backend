@@ -2606,6 +2606,13 @@ CREATE TABLE IF NOT EXISTS public.usage_seen (
 );
 CREATE INDEX IF NOT EXISTS usage_seen_user_idx ON public.usage_seen USING btree (user_id);
 
+-- days a consenting user was active (local day), swept after 35 days
+CREATE TABLE IF NOT EXISTS public.active_days (
+    user_id integer NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    day date NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
+
 -- distinct people per day and week (across all hours), also totals only
 CREATE TABLE IF NOT EXISTS public.usage_people (
   scope    text        NOT NULL CHECK (scope IN ('day', 'week')),
